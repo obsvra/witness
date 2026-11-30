@@ -1,0 +1,9 @@
+{
+  "method_name": "SplitPayment",
+  "requirement": "split a payment of N cents evenly across k recipients, no cent lost or gained, no recipient shorted more than any other",
+  "backend": "dafny",
+  "spec_text": "function Sum(s: seq<int>): int\n{\n  if |s| == 0 then 0 else s[0] + Sum(s[1..])\n}\n\nmethod SplitPayment(N: int, k: int) returns (shares: seq<int>)\n  requires N >= 0\n  requires k >= 1\n  ensures |shares| == k\n  ensures Sum(shares) == N\n  ensures forall i :: 0 <= i < k ==> shares[i] >= 0\n  ensures forall i, j :: 0 <= i < k && 0 <= j < k ==> (shares[i] - shares[j] <= 1 && shares[j] - shares[i] <= 1)\n  ensures forall i :: 0 <= i < k ==> shares[i] == N / k || shares[i] == N / k + 1\n{\n  // implementation goes here -- stage [6], not this stage\n}",
+  "content_hash": "675f83cafbca831919c69ddab8313565a19cb8c01bf72efc2eb3d313ee81cee8",
+  "confirmed_at": "2026-08-24T17:58:39.673562+00:00",
+  "finding_count": 5
+}

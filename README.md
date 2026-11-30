@@ -1,0 +1,138 @@
+<img src="docs/assets/witness-logo.svg" width="96" height="96" alt="Witness logo">
+
+# Witness
+
+**Plain English in → mathematically verified, importable production code + boundary tests + incremental CI gate out.**
+
+Witness is an open-source (**Apache-2.0**) autoformalization and adversarial specification-confirmation harness developed by **Kevin Krom / [Obsvra](https://obsvra.com)**.
+
+Instead of asking developers to read or write formal Dafny specifications, Witness treats LLMs as untrusted, swappable proposal generators behind deterministic theorem-prover gates (**Dafny 4.11 + Z3 4.12**):
+
+1. Drafts a formal contract and enforces deterministic **anti-cheat** (`assume`/`{:axiom}`/`requires false` banned) and **constructive non-vacuity** checks.
+2. Runs **concrete + Z3 symbolic adversarial critique** to surface concrete, mechanically verified `(input, output)` edge cases.
+3. Walks you through a **2-minute plain-English interview** (in the terminal or the local web UI `witness ui`), automatically redrafting and regression-checking against your feedback until your intent converges.
+4. Locks the confirmed contract (`specs/<Name>.locked.json`), synthesizes and mathematically proves an implementation (`src/<name>.dfy`), and compiles **working, production-ready libraries** for **Python, TypeScript/JS, Rust (+ C-ABI `.h`), C# (.NET), and Go**.
+
+---
+
+## Quickstart (2 Minutes)
+
+### 1. Install Witness and the pinned verifier toolchain
+```bash
+pip install -e .
+./scripts/install-toolchain.sh
+```
+
+`install-toolchain.sh` downloads the exact pinned **Dafny 4.11.0 + Z3 4.12.1** toolchain declared in [`witness-toolchain.lock`](witness-toolchain.lock) into `.toolchain/`.
+
+### 2. Configure any supported LLM provider
+```bash
+cp .env.example .env
+```
+
+Witness is **provider-agnostic** — configure **Google Gemini**, **Anthropic**, **OpenAI**, or **OpenRouter** (and freely mix model families across drafting and adversarial critique):
+
+```dotenv
+# Example: Gemini Developer API
+GOOGLE_API_KEY=your-key-here
+WITNESS_STAGE1_MODEL=gemini-4-neon
+WITNESS_STAGE2_MODEL=gemini-4-hydrogen
+WITNESS_STAGE6_MODEL=gemini-4-neon
+WITNESS_STAGE2_THINKING_BUDGET=1024
+```
+
+*(Provider routing is inferred automatically from the model slug: `gemini-*`, `claude-*`, `gpt-*`, or `org/model` for OpenRouter.)*
+
+### 3. Launch the Local Verification Studio (`witness ui`)
+```bash
+witness ui
+```
+
+Or run the full pipeline directly from the CLI:
+```bash
+witness draft \
+  "Split a payment of N cents evenly across k recipients so no money is lost and no one is shorted." \
+  --critique-mode hybrid \
+  --export-tests \
+  --build-target py
+```
+
+---
+
+## One Verified Proof → Six Host-Language Targets
+
+`witness build` runs anti-cheat checks and full Dafny verification (**never `--no-verify`**) before emitting clean, idiomatic host-language packages — including **algebraic `datatype`s** (enums, records, tagged sums) and **tuples**:
+
+| Target | Command | Output | Runtime / Dependencies |
+|---|---|---|---|
+| **Python** | `witness build src/post_transaction.dfy --target py` | `dist/verified/post_transaction.py` | Plain Python (`int`, `bool`, `str`, `list`, `tuple`, `Enum`, `@dataclass`) |
+| **TypeScript / JS** | `witness build src/post_transaction.dfy --target ts` | `dist/verified/post_transaction.mjs` + `.d.ts` | Zero-dependency Node.js ESM (bundled `BigInt` Euclidean shim) |
+| **Rust (+ C-ABI)** | `witness build src/post_transaction.dfy --target rs` | Cargo crate `dist/verified/post_transaction_rs/` + `post_transaction.h` | Native `i64`/`bool`/`String`/`Vec`/`enum`/`struct` + `cdylib` C header |
+| **C# / .NET** | `witness build src/post_transaction.dfy --target cs` | `.csproj` library `dist/verified/post_transaction_cs/` | Zero-NuGet `.NET` (`long`, ValueTuples, `enum`, `record`) |
+| **Go** | `witness build src/post_transaction.dfy --target go` | Self-contained module `dist/verified/post_transaction_go/` | Native `int64`, multiple returns `(bool, int64)`, typed enums & structs |
+
+Example — calling the verified banking overdraft rule (`src/post_transaction.dfy`) in Python, TypeScript, and C:
+
+```python
+from dist.verified.post_transaction import post_transaction
+ok, new_balance = post_transaction(1000, -2001)  # -> (True, -2001)
+```
+
+```ts
+import { postTransaction } from "./dist/verified/post_transaction.mjs";
+const [ok, newBalance] = postTransaction(1000, -2001); // -> [true, -2001]
+```
+
+```c
+#include "post_transaction.h"
+PostTransactionResult r = witness_post_transaction(1000, -2001); // r.item_0 == true, r.item_1 == -2001
+```
+
+---
+
+## CLI Reference
+
+| Command | What it does |
+|---|---|
+| `witness ui [--port 7860] [--no-open]` | Zero-dependency local web UI (`127.0.0.1`) for interactive adversarial interviews (Accept/Reject edge-case cards) and the incremental repo verification dashboard. |
+| `witness triage "<feature spec>"` | **Stage 0:** Separates a messy requirement into pure **Verifiable Core** components vs. **Effectful Shell** boundaries. |
+| `witness draft "<requirement>"` | **Stages 1–6:** Closed-loop draft, soundness gates, concrete/Z3 symbolic critique (`--critique-mode hybrid`), interactive confirmation/redraft, spec lock, proof synthesis, optional `--two-step`, `--export-tests`, `--build-target`. |
+| `witness verify <file.dfy> [--spec specs/<Name>.locked.json]` | Verifies with a content-addressed cache and disambiguates failures into `REFUTED` (concrete counterexample, exit `1`) vs. `UNKNOWN` (prover gap, exit `2`). |
+| `witness verify --all [--manifest witness.toml] [--format text\|markdown\|json]` | **Incremental repo/CI gate:** verifies all functions in topological order with `depgraph` transitive invalidation; unchanged functions hit cache in `0.00s` with zero LLM calls. |
+| `witness build <file.dfy> --target py\|js\|ts\|go\|cs\|rs` | Anti-cheat check + full proof verification + idiomatic host-language package export. |
+| `witness testgen <file.dfy> [--mode Block\|Path\|InlinedBlock]` | Exports a standalone Dafny `{:test}` boundary test suite via `dafny generate-tests`. |
+
+---
+
+## Incremental CI Gate
+
+A ready-to-use GitHub Actions workflow lives at [`.github/workflows/witness-verify.yml`](.github/workflows/witness-verify.yml). Once specs are locked, CI runs **100% locally with zero LLM calls** using the 4-part cache `(spec_hash, impl_hash, dep_hash, toolchain_hash)` and standard exit codes:
+
+- `0` — `VERIFIED` (pass)
+- `1` — `REFUTED` (concrete counterexample found — blocks merge)
+- `2` — `UNKNOWN` (prover gap — blocks merge conservatively)
+
+---
+
+## Reproducible Cross-Model Evals (`evals/`)
+
+Benchmark synthesis pass rates, concrete/Z3 symbolic critique precision & planted-trap recall (23 deterministic traps across 12 curated cases), and simulated-human oracle convergence:
+
+```bash
+python3 -m evals list
+python3 -m evals run --suite critique --runner sdk --model gemini-4-hydrogen --critique-mode symbolic
+```
+
+Measured baseline on the 12-case corpus:
+- **Synthesis (`gemini-4-neon`):** **100.0%** first-pass (12/12, including relational `stable_sort_pairs`), 0 anti-cheat/vacuity failures.
+- **Adversarial Critique (`gemini-4-hydrogen`):** 100.0% gate precision / 95.7% recall (`concrete`), 86.2% precision / 95.7% recall (`symbolic`), **100.0% combined recall (23/23 planted traps)** in `hybrid` mode.
+- **Oracle Convergence:** **100.0%** (2/2), automatically detecting and redrafting cliff-vs-marginal tax ambiguity in 2 rounds.
+
+---
+
+## Documentation & Policies
+
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Pipeline stages, soundness gates, incremental caching, and backend architecture.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Current contribution policy (Issues & Discussions open; unsolicited PRs paused while backend interfaces stabilize toward v1.0).
+- [`SECURITY.md`](SECURITY.md) — Threat model and vulnerability disclosure policy.
+- [`LICENSE`](LICENSE) — Apache License 2.0 (Copyright 2026 Obsvra / Kevin Krom).

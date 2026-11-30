@@ -1,0 +1,39 @@
+name: witness-verify
+
+# Incremental verification & test CI gate for Witness.
+# Exit code contract for `witness verify --all`:
+#   0 -> VERIFIED (all functions proven)
+#   1 -> REFUTED  (concrete counterexample found; blocks merge)
+#   2 -> UNKNOWN  (prover gap; blocks merge conservatively)
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Witness
+        run: pip install -e .
+
+      - name: Install pinned Dafny + Z3 toolchain
+        run: ./scripts/install-toolchain.sh
+
+      - name: Run unit & integration tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run incremental verification gate
+        run: |
+          witness verify --all --format markdown | tee witness-report.md
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat witness-report.md >> "$GITHUB_STEP_SUMMARY"
+          fi

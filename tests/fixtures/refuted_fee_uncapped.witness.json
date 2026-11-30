@@ -1,0 +1,9 @@
+{
+  "target": "ApplyFeeCapped",
+  "checker": "CheckApplyFeeCapped",
+  "args": [
+    {"name": "feeCents", "min": 0, "max": 10000},
+    {"name": "maxFeeCents", "min": 0, "max": 10000}
+  ],
+  "boundary_cases": [[0, 0], [0, 100], [100, 0], [100, 100], [50, 100], [100, 50]]
+}

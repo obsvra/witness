@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Witness — Adversarial Spec &amp; Verification Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/static/favicon.svg" class="brand-logo" width="36" height="36" alt="Witness logo" />
+      <div>
+        <div class="brand-title">Witness</div>
+        <div class="brand-sub">Obsvra · Formal Verification Studio</div>
+      </div>
+    </div>
+
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-tab="interview" role="tab" aria-selected="true">
+        Adversarial Interview
+      </button>
+      <button class="tab" data-tab="repo" role="tab" aria-selected="false">
+        Repo Dashboard
+        <span id="repo-count-pill" class="pill-count">0</span>
+      </button>
+    </nav>
+
+    <div class="topbar-meta">
+      <span id="health-badge" class="status-pill neutral">Checking toolchain</span>
+      <button id="theme-toggle-btn" class="btn btn-ghost btn-sm" type="button" aria-label="Toggle Paper or Night theme">
+        Night
+      </button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- ================================================================ -->
+    <!-- TAB 1: ADVERSARIAL INTERVIEW                                     -->
+    <!-- ================================================================ -->
+    <section id="tab-interview" class="tab-panel active">
+      <div class="interview-grid">
+        <div class="interview-main">
+          <!-- Composer Card -->
+          <div class="card composer-card" id="composer-card">
+            <div class="card-header">
+              <h2>Describe the rule you want verified</h2>
+              <div class="starter-pills">
+                <span class="muted small">Try:</span>
+                <button type="button" class="chip" data-example="shipping">Tiered Shipping</button>
+                <button type="button" class="chip" data-example="split">Split Payment</button>
+                <button type="button" class="chip" data-example="order">Order State Machine</button>
+              </div>
+            </div>
+
+            <textarea
+              id="requirement-input"
+              rows="3"
+              placeholder="e.g. Compute a tiered shipping fee: free for orders >= 100 dollars, flat 10 dollars under 100 dollars."
+            ></textarea>
+
+            <div class="options-row">
+              <label class="option-group">
+                <span>Critique Mode</span>
+                <select id="opt-critique-mode">
+                  <option value="hybrid" selected>Hybrid (Concrete + Z3 Symbolic)</option>
+                  <option value="concrete">Concrete Examples Only</option>
+                  <option value="symbolic">Z3 Symbolic Only</option>
+                </select>
+              </label>
+
+              <label class="option-group">
+                <span>Max Rounds</span>
+                <select id="opt-max-rounds">
+                  <option value="2">2 rounds</option>
+                  <option value="3">3 rounds</option>
+                  <option value="4" selected>4 rounds</option>
+                  <option value="5">5 rounds</option>
+                  <option value="6">6 rounds</option>
+                </select>
+              </label>
+
+              <div class="option-checks">
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="opt-target-py" checked />
+                  <span>Python</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="opt-target-ts" checked />
+                  <span>TypeScript</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="opt-target-rs" />
+                  <span>Rust</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="opt-target-go" />
+                  <span>Go</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="opt-target-cs" />
+                  <span>C#</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="opt-export-tests" checked />
+                  <span>Boundary Tests</span>
+                </label>
+                <label class="checkbox-pill">
+                  <input type="checkbox" id="opt-two-step" />
+                  <span>Two-Step Ontology</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="composer-actions">
+              <button id="start-interview-btn" class="btn btn-primary" type="button">
+                Start Verification Interview
+              </button>
+              <button id="cancel-session-btn" class="btn btn-ghost hidden" type="button">
+                Cancel Session
+              </button>
+              <span id="composer-error" class="error-inline"></span>
+            </div>
+          </div>
+
+          <!-- Active Session Progress -->
+          <div id="session-stage-card" class="card hidden">
+            <div class="stage-header">
+              <div>
+                <div class="stage-title-row">
+                  <span id="session-status-badge" class="status-pill info">RUNNING</span>
+                  <h3 id="session-method-title">Drafting specification…</h3>
+                </div>
+                <p id="session-stage-message" class="muted">Starting…</p>
+              </div>
+              <div class="stage-elapsed">
+                <span id="session-round-pill" class="badge">Round 1 / 3</span>
+                <span id="session-elapsed" class="muted mono small">0.0s</span>
+              </div>
+            </div>
+
+            <div class="stepper" id="pipeline-stepper">
+              <div class="step" data-step="draft"><span class="dot"></span>Contract &amp; Gates</div>
+              <div class="step" data-step="critique"><span class="dot"></span>Edge-Case Critique</div>
+              <div class="step" data-step="confirm"><span class="dot"></span>Human Confirmation</div>
+              <div class="step" data-step="prove"><span class="dot"></span>Prove &amp; Export</div>
+            </div>
+
+            <!-- Collapsible Formal Contract (Hidden by default for zero-jargon UX) -->
+            <details id="contract-details" class="contract-drawer hidden">
+              <summary>
+                <span>Inspect Formal Dafny Contract (Optional)</span>
+                <span id="contract-meta-pill" class="badge"></span>
+              </summary>
+              <pre id="contract-raw-dfy" class="code-block"></pre>
+            </details>
+          </div>
+
+          <!-- Upfront Ambiguity Elicitation Panel (Two-Step mode) -->
+          <div id="ambiguities-panel" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>Clarify Upfront Requirements</h3>
+                <p class="muted small">Answer these before Witness synthesizes the formal contract.</p>
+              </div>
+            </div>
+            <div id="ambiguities-list" class="finding-list"></div>
+            <div class="decision-bar">
+              <span class="muted small">Selections lock the contract vocabulary for this session.</span>
+              <button id="submit-ambiguities-btn" class="btn btn-primary" type="button">
+                Apply Clarifications
+              </button>
+            </div>
+          </div>
+
+          <!-- Edge-Case Confirmation Cards -->
+          <div id="findings-panel" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>Review Mechanically Verified Edge Cases</h3>
+                <p class="muted small">
+                  Every example below is proven possible under the current draft contract. Accept behaviors you want, or reject ones that contradict your intent.
+                </p>
+              </div>
+            </div>
+            <div id="findings-list" class="finding-list"></div>
+            <div class="decision-bar">
+              <span id="decision-progress" class="muted small">0 / 0 reviewed</span>
+              <button id="submit-decisions-btn" class="btn btn-primary" type="button" disabled>
+                Submit Decisions
+              </button>
+            </div>
+          </div>
+
+          <!-- Final Verified Result Panel -->
+          <div id="result-panel" class="card result-card hidden">
+            <div class="card-header">
+              <div>
+                <div class="stage-title-row">
+                  <span class="status-pill verified">VERIFIED &amp; LOCKED</span>
+                  <h3 id="result-method-name">Function Verified</h3>
+                </div>
+                <p id="result-summary-line" class="muted small"></p>
+              </div>
+              <span id="result-lock-hash" class="badge mono"></span>
+            </div>
+
+            <div id="result-exports" class="exports-grid"></div>
+            <div id="result-artifacts" class="artifact-buttons"></div>
+          </div>
+
+          <!-- Error Panel -->
+          <div id="error-panel" class="card error-card hidden">
+            <h3>Interview Stopped</h3>
+            <pre id="error-detail" class="code-block"></pre>
+          </div>
+
+          <!-- Round History -->
+          <div id="history-panel" class="card hidden">
+            <h3>Confirmation History</h3>
+            <div id="history-list" class="history-list"></div>
+          </div>
+        </div>
+
+        <!-- Right Sidebar: Live Event Timeline + Recent Sessions -->
+        <aside class="interview-sidebar">
+          <div class="card">
+            <div class="card-header">
+              <h3>Live Pipeline Activity</h3>
+            </div>
+            <div id="event-log" class="event-log">
+              <div class="muted small">Start an interview to watch Witness draft, verify, and prove your contract in real time.</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Recent Sessions</h3>
+            </div>
+            <div id="sessions-list" class="sessions-list">
+              <div class="muted small">No sessions yet in this run.</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- TAB 2: REPO VERIFICATION DASHBOARD                               -->
+    <!-- ================================================================ -->
+    <section id="tab-repo" class="tab-panel">
+      <div class="metrics-strip">
+        <div class="metric-card">
+          <div class="metric-label">Tracked Functions</div>
+          <div class="metric-value" id="m-total">0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Verified</div>
+          <div class="metric-value ok" id="m-verified">0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Incremental Cache Hits</div>
+          <div class="metric-value accent" id="m-cached">0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Refuted / Unknown</div>
+          <div class="metric-value danger" id="m-failed">0</div>
+        </div>
+        <div class="metric-card">
+          <div class="metric-label">Last Verify Time</div>
+          <div class="metric-value mono" id="m-elapsed">—</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Repository Verification Gate</h2>
+            <p id="repo-manifest-subtitle" class="muted small">Loading manifest…</p>
+          </div>
+          <div class="toolbar-actions">
+            <button id="copy-md-btn" class="btn btn-ghost hidden" type="button">
+              Copy PR Markdown
+            </button>
+            <button id="verify-all-btn" class="btn btn-primary" type="button">
+              Verify All (Incremental)
+            </button>
+          </div>
+        </div>
+
+        <div id="depgraph-wrap" class="depgraph-wrap hidden">
+          <div class="small muted depgraph-label">Topological Dependency Graph (click any node to inspect)</div>
+          <svg id="depgraph-svg" class="depgraph-svg"></svg>
+        </div>
+
+        <div id="repo-build-banner" class="build-banner hidden"></div>
+
+        <div class="table-wrap">
+          <table class="repo-table">
+            <thead>
+              <tr>
+                <th>Function</th>
+                <th>Status</th>
+                <th>Cache / Attribution</th>
+                <th>Time</th>
+                <th>Files</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="repo-table-body">
+              <tr><td colspan="6" class="muted">Loading repository functions…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Slide-over Code & Artifact Inspector -->
+  <div id="inspector-backdrop" class="inspector-backdrop hidden"></div>
+  <aside id="inspector-drawer" class="inspector-drawer hidden" aria-label="Artifact Inspector">
+    <div class="inspector-header">
+      <div>
+        <div id="inspector-title" class="mono">artifact</div>
+        <div id="inspector-meta" class="muted small"></div>
+      </div>
+      <div class="toolbar-actions">
+        <button id="inspector-copy-btn" class="btn btn-ghost btn-sm" type="button">Copy</button>
+        <button id="inspector-close-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+    </div>
+    <pre id="inspector-code" class="inspector-code"></pre>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

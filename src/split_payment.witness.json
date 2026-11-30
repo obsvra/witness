@@ -1,0 +1,9 @@
+{
+  "target": "SplitPayment",
+  "checker": "CheckSplitPayment",
+  "args": [
+    {"name": "totalCents", "min": 0, "max": 10000},
+    {"name": "numRecipients", "min": 1, "max": 20}
+  ],
+  "boundary_cases": [[0, 1], [0, 4], [1, 1], [1, 5], [99, 3], [100, 3], [100, 4], [2, 5]]
+}

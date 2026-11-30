@@ -1,0 +1,24 @@
+# First real third-party dependency (stage [1]'s LLM calls) -- everything
+# before this was stdlib-only, per HARNESS.md's minimal-dependencies
+# decisions. Pinned, consistent with how the Dafny toolchain itself is
+# pinned (see witness-toolchain.lock) -- for the same reason: a version
+# drift here shouldn't be a silent, unexplained variable.
+anthropic==0.98.0
+
+# Already installed transitively via anthropic -> httpx, but scripts/
+# smoke_test_tool_calling.py imports it directly for an explicit SSL
+# context (macOS python.org builds don't use the system CA store by
+# default) -- pinning it explicitly rather than relying on an
+# undeclared transitive version.
+certifi==2026.04.22
+
+# Stage [2]'s LLM (via OpenRouter) needs OpenAI-shaped tool-calling, a
+# genuinely different request/response format from Anthropic's -- see
+# witness/critique.py. Having both real SDKs installed also makes
+# swapping which provider backs which stage easier later, not just
+# whichever one happens to be wired up today.
+openai==3.3.1
+
+# Google Gemini Developer API SDK (metered GOOGLE_API_KEY routing for
+# stages [1], [2], and [6] via witness/llm.py).
+google-genai==3.6.1

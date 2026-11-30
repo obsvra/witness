@@ -1,0 +1,25 @@
+# Secrets — never commit API keys or local overrides
+.env
+.env.*
+!.env.example
+*.key
+
+# Python build & cache artifacts
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# OS metadata
+.DS_Store
+
+# Pinned verifier toolchain binaries (reproducible via ./scripts/install-toolchain.sh)
+.toolchain/
+
+# Local incremental verification caches and session logs
+.witness-cache/
+.witness-cache-whyml/
+.witness-logs/

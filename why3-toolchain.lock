@@ -1,0 +1,22 @@
+# Pinned verifier toolchain for the WhyML/Why3 track. Mirrors
+# witness-toolchain.lock's role (see that file and DESIGN.md's
+# cache-invalidation sketch) for the Why3 track's toolchain_hash
+# component -- SMT solvers are not stable across versions, Alt-Ergo is
+# no exception, and this is what keeps a solver-version bump from
+# silently going unnoticed by the cache.
+#
+# Installed via opam, not a fetched release zip like Dafny -- there's no
+# platform-specific asset to pick, so reproduction is a package install
+# rather than a download-and-unzip:
+#   brew install opam
+#   opam init -y
+#   eval $(opam env)
+#   opam install -y why3.1.8.2 alt-ergo.2.6.3
+#   why3 config detect
+#
+# Verified working end-to-end on this machine (arm64 macOS) 2026-08-25:
+# `why3 prove -P "Alt-Ergo,2.6.3" <file>.mlw` and `why3 execute --rac`
+# both succeeded using this exact pinned combination.
+
+why3_version = "1.8.2"
+alt_ergo_version = "2.6.3"

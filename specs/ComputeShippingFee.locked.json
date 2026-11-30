@@ -1,0 +1,30 @@
+{
+  "method_name": "ComputeShippingFee",
+  "requirement": "Compute a tiered shipping fee: free for orders >= 100 dollars, flat 10 dollars under 100 dollars",
+  "backend": "dafny",
+  "spec_text": "method ComputeShippingFee(orderTotal: int) returns (fee: int)\n  requires orderTotal >= 0\n  ensures orderTotal >= 100 ==> fee == 0\n  ensures orderTotal < 100 ==> fee == 10\n{\n  // implementation goes here -- stage [6], not this stage\n}",
+  "content_hash": "231439ecf2d19edb8091a9bbf07d9c5c3876c1063cdbe3080ec18722fe9bdea4",
+  "confirmed_at": "2026-11-30T00:48:36.814317+00:00",
+  "finding_count": 3,
+  "depends_on": [],
+  "draft_spec": {
+    "method_name": "ComputeShippingFee",
+    "parameters": [
+      {
+        "name": "orderTotal",
+        "type": "int"
+      }
+    ],
+    "return_name": "fee",
+    "return_type": "int",
+    "requires": [
+      "orderTotal >= 0"
+    ],
+    "ensures": [
+      "orderTotal >= 100 ==> fee == 0",
+      "orderTotal < 100 ==> fee == 10"
+    ],
+    "helper_functions": [],
+    "datatypes": []
+  }
+}

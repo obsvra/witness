@@ -1,0 +1,9 @@
+{
+  "method_name": "ApplyFeeCap",
+  "requirement": "Apply a fee capped at a maximum: the actual fee charged should never exceed the cap, should never exceed the original requested fee, and should exactly equal the requested fee whenever the requested fee is already within the cap.",
+  "backend": "dafny",
+  "spec_text": "method ApplyFeeCap(requestedFee: int, cap: int) returns (actualFee: int)\n  requires requestedFee >= 0\n  requires cap >= 0\n  ensures actualFee <= cap\n  ensures actualFee <= requestedFee\n  ensures requestedFee <= cap ==> actualFee == requestedFee\n  ensures requestedFee > cap ==> actualFee == cap\n  ensures actualFee >= 0\n{\n  // implementation goes here -- stage [6], not this stage\n}",
+  "content_hash": "67b4d971be6e8a1dd23f5faf89da8270b0f81fc9e0040acd2686c198f40446ab",
+  "confirmed_at": "2026-08-24T20:53:55.049431+00:00",
+  "finding_count": 5
+}

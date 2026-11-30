@@ -1,0 +1,9 @@
+module Fee_cap
+  use int.Int
+  let function fee_cap (requested: int) (cap: int) : int
+    requires { requested >= 0 }
+    requires { cap >= 0 }
+    ensures  { requested <= cap -> result = requested }
+    ensures  { requested > cap  -> result = cap }
+  = requested (* bug: ignores the cap entirely, mirrors refuted_fee_uncapped.dfy *)
+end

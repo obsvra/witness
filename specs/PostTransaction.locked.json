@@ -1,0 +1,35 @@
+{
+  "method_name": "PostTransaction",
+  "requirement": "When a transaction is posted to an account with a positive balance, allow it to create a negative balance of up to $25. If the negative balance is -$10 or greater, assess no penalty, otherwise assess a penalty of $10.",
+  "backend": "dafny",
+  "spec_text": "method PostTransaction(balanceCents: int, transactionCents: int) returns (result: (bool, int))\n  requires balanceCents > 0\n  ensures balanceCents + transactionCents < -2500 ==> result == (false, balanceCents)\n  ensures balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> result == (true, balanceCents + transactionCents - 1000)\n  ensures balanceCents + transactionCents >= -1000 ==> result == (true, balanceCents + transactionCents)\n{\n  // implementation goes here -- stage [6], not this stage\n}",
+  "content_hash": "dd574d85707019a034ae8b523c8daa5f2efe069154c07b6f1012aae994756fd0",
+  "confirmed_at": "2026-11-30T02:21:01.076130+00:00",
+  "finding_count": 3,
+  "depends_on": [],
+  "draft_spec": {
+    "method_name": "PostTransaction",
+    "parameters": [
+      {
+        "name": "balanceCents",
+        "type": "int"
+      },
+      {
+        "name": "transactionCents",
+        "type": "int"
+      }
+    ],
+    "return_name": "result",
+    "return_type": "(bool, int)",
+    "requires": [
+      "balanceCents > 0"
+    ],
+    "ensures": [
+      "balanceCents + transactionCents < -2500 ==> result == (false, balanceCents)",
+      "balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> result == (true, balanceCents + transactionCents - 1000)",
+      "balanceCents + transactionCents >= -1000 ==> result == (true, balanceCents + transactionCents)"
+    ],
+    "helper_functions": [],
+    "datatypes": []
+  }
+}

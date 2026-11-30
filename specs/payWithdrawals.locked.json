@@ -1,0 +1,9 @@
+{
+  "method_name": "payWithdrawals",
+  "requirement": "Given a list of withdrawal requests and a total available balance, pay out each request in order from the balance: each request should receive the full amount requested if the remaining balance covers it, or whatever balance remains if not enough is left, and any request coming after the balance is exhausted should receive nothing.",
+  "backend": "dafny",
+  "spec_text": "function remainingBalance(requests: seq<nat>, balance: nat, i: int): nat\n  requires 0 <= i <= |requests|\n  decreases i\n{\n  if i == 0 then balance\n  else\n    var prevRemaining := remainingBalance(requests, balance, i-1);\n    if prevRemaining >= requests[i-1] then prevRemaining - requests[i-1] else 0\n}\n\nmethod payWithdrawals(requests: seq<nat>, balance: nat) returns (result: seq<nat>)\n  ensures |result| == |requests|\n  ensures forall i :: 0 <= i < |requests| ==> result[i] <= requests[i]\n  ensures forall i :: 0 <= i < |requests| ==> result[i] == (if remainingBalance(requests, balance, i) >= requests[i] then requests[i] else remainingBalance(requests, balance, i))\n{\n  // implementation goes here -- stage [6], not this stage\n}",
+  "content_hash": "0a165238a3711ed8f64ab97d2ba0bf542f1f134f8df036563d09aade97281650",
+  "confirmed_at": "2026-08-24T20:44:41.177849+00:00",
+  "finding_count": 5
+}

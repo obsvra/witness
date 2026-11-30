@@ -1,0 +1,38 @@
+# Pinned verifier toolchain for Witness.
+#
+# Referenced by DESIGN.md's cache-invalidation sketch (toolchain_hash) and
+# HARNESS.md's CI gate wiring. Both local dev and CI must use exactly this
+# version — a mismatch means every cache lookup looks like a toolchain-only
+# miss even when nothing meaningful changed. See HARNESS.md for why this
+# file exists at all.
+#
+# To fetch (matching what's already installed at .toolchain/ on this
+# machine — not committed, see .gitignore):
+#   curl -sL -o dafny.zip <asset_url for your platform, see below>
+#   unzip dafny.zip -d .toolchain/
+#
+# Verified working end-to-end on this machine (arm64 macOS) 2026-08-23:
+# `dafny verify` on a trivial method succeeded using the bundled solver.
+
+dafny_version = "4.11.0"
+dafny_commit  = "fcb2042d6d043a2634f0854338c08feeaaaf4ae2"
+source        = "https://github.com/dafny-lang/dafny/releases/tag/v4.11.0"
+
+# Release assets per platform (same Dafny version, same bundled Z3 set —
+# pick the one matching your machine):
+#   arm64-macos-13  — https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-arm64-macos-13.zip
+#   x64-macos-13    — https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-macos-13.zip
+#   x64-ubuntu-22.04 (CI target) — https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-ubuntu-22.04.zip
+#   x64-windows-2022 — https://github.com/dafny-lang/dafny/releases/download/v4.11.0/dafny-4.11.0-x64-windows-2022.zip
+
+# Z3 ships bundled inside the Dafny release archive itself (.toolchain/dafny/z3/bin/),
+# not fetched separately — pinning dafny_version above transitively pins the
+# solver too. This build bundles both z3-4.12.1 and z3-4.14.1, but only
+# z3-4.12.1 is actually the default: confirmed empirically (2026-08-23) by
+# hiding each binary in turn and re-running `dafny verify` — with only
+# z3-4.14.1 present, Dafny errored out asking specifically for
+# `bin/z3-4.12.1`, rather than falling back to the other bundled version.
+# z3-4.14.1's purpose in the bundle is unclear (possibly reachable only via
+# --solver-path) but it is not what a bare `dafny verify` invokes.
+
+z3_version = "4.12.1"

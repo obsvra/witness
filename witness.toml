@@ -1,0 +1,41 @@
+# Witness verification manifest for incremental repo-wide CI checks (`witness verify --all`).
+# Dependencies are combined from explicit `depends_on` lists, locked specs, and
+# automatic Dafny `include "..."` detection.
+
+[toolchain]
+lock = "witness-toolchain.lock"
+
+[[functions]]
+name = "SplitPayment"
+impl = "src/split_payment.dfy"
+spec = "specs/SplitPayment.locked.json"
+depends_on = []
+
+[[functions]]
+name = "ApplyFeeCap"
+impl = "src/apply_fee_cap.dfy"
+spec = "specs/ApplyFeeCap.locked.json"
+depends_on = []
+
+[[functions]]
+name = "ApplyFeeCapped"
+impl = "src/apply_fee_capped.dfy"
+depends_on = []
+
+[[functions]]
+name = "payWithdrawals"
+impl = "src/pay_withdrawals.dfy"
+spec = "specs/payWithdrawals.locked.json"
+depends_on = []
+
+[[functions]]
+name = "ComputeShippingFee"
+impl = "src/compute_shipping_fee.dfy"
+spec = "specs/ComputeShippingFee.locked.json"
+depends_on = []
+
+[[functions]]
+name = "PostTransaction"
+impl = "src/post_transaction.dfy"
+spec = "specs/PostTransaction.locked.json"
+depends_on = []
