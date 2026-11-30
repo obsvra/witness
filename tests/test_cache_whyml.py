@@ -1,9 +1,12 @@
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
 from witness.cache_whyml import UNKNOWN_RETRY_BUDGET, CacheEntry, compute_hashes, get_or_verify
+
+_HAS_WHY3 = shutil.which("why3") is not None
 
 FIXTURES = Path(__file__).parent / "fixtures"
 REPO_ROOT = Path(__file__).parent.parent
@@ -37,6 +40,7 @@ class TestComputeHashes(unittest.TestCase):
             self.assertEqual(impl_hash_1, impl_hash_2)
 
 
+@unittest.skipUnless(_HAS_WHY3, "Why3 toolchain not installed")
 class TestGetOrVerify(unittest.TestCase):
     def test_verified_is_cache_hit_on_second_call(self):
         with tempfile.TemporaryDirectory() as tmp:

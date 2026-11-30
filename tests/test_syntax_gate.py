@@ -2,7 +2,10 @@
 during this session (2026-08-23), not synthetic/imagined good or bad
 specs -- real evidence that the gate catches real failure modes."""
 
+import shutil
 import unittest
+
+_HAS_WHY3 = shutil.which("why3") is not None
 
 from witness.draft import DraftSpec
 from witness.syntax_gate import DEFAULT_MAX_DRAFT_ATTEMPTS, check_draft_syntax, draft_and_check
@@ -112,10 +115,12 @@ DAFNY_HABIT_SLIP_WHYML = DraftSpec(
 
 
 class TestSyntaxGateWhyML(unittest.TestCase):
+    @unittest.skipUnless(_HAS_WHY3, "Why3 toolchain not installed")
     def test_real_draft_passes(self):
         result = check_draft_syntax(FEE_CAP_WHYML, backend="whyml")
         self.assertTrue(result.passed, result.unexpected_errors)
 
+    @unittest.skipUnless(_HAS_WHY3, "Why3 toolchain not installed")
     def test_dafny_habit_slip_fails_with_unbound_type(self):
         result = check_draft_syntax(DAFNY_HABIT_SLIP_WHYML, backend="whyml")
         self.assertFalse(result.passed)
@@ -223,6 +228,7 @@ GOOD_WHYML_TOOL_INPUT = {
 }
 
 
+@unittest.skipUnless(_HAS_WHY3, "Why3 toolchain not installed")
 class TestDraftAndCheckWhyML(unittest.TestCase):
     def test_retries_with_the_real_parser_error_and_succeeds(self):
         client = _ScriptedClient([BAD_WHYML_TOOL_INPUT, GOOD_WHYML_TOOL_INPUT])

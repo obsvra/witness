@@ -4,7 +4,10 @@ nvidia/nemotron-3-ultra-550b-a55b:free against the real confirmed spec
 (2026-08-24), not synthetic examples -- real evidence the gate accepts
 genuine claims and rejects wrong ones."""
 
+import shutil
 import unittest
+
+_HAS_WHY3 = shutil.which("why3") is not None
 from unittest.mock import patch
 
 from witness.critique import Finding, critique_and_verify, critique_spec, verify_finding
@@ -346,6 +349,7 @@ class TestVerifyFindingWhyML(unittest.TestCase):
     Dafny-side checker-gate tests above -- no reason to mock a local,
     deterministic CLI tool."""
 
+    @unittest.skipUnless(_HAS_WHY3, "Why3 toolchain not installed")
     def test_rejects_a_wrong_claim(self):
         # requested > cap but claims output == requested: violates the
         # second ensures clause.
@@ -360,6 +364,7 @@ class TestVerifyFindingWhyML(unittest.TestCase):
         self.assertFalse(result.gate_passed)
         self.assertIn("result = cap", result.gate_detail)
 
+    @unittest.skipUnless(_HAS_WHY3, "Why3 toolchain not installed")
     def test_accepts_a_correct_claim(self):
         finding = Finding(
             category="B",

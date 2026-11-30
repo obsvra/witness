@@ -3,11 +3,14 @@ tests/test_fuzz.py's Dafny-side equivalent -- no reason to mock a local,
 deterministic CLI tool. Fixtures mirror the Dafny track's naming
 (refuted_fee_uncapped / verified_*) for the same underlying bug shape."""
 
+import shutil
 import unittest
 from pathlib import Path
 
 from witness.fuzz import ArgDomain
 from witness.fuzz_whyml import WhyMLFuzzSpec, fuzz_whyml
+
+_HAS_WHY3 = shutil.which("why3") is not None
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -19,6 +22,7 @@ FEE_CAP_SPEC = WhyMLFuzzSpec(
 )
 
 
+@unittest.skipUnless(_HAS_WHY3, "Why3 toolchain not installed")
 class TestFuzzWhyML(unittest.TestCase):
     def test_refuted_fixture_found_by_boundary_case(self):
         """The cap-ignoring bug should be caught by a fixed boundary case,
