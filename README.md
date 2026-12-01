@@ -13,6 +13,12 @@ Instead of asking developers to read or write formal Dafny specifications, Witne
 3. Walks you through a **2-minute plain-English interview** (in the terminal or the local web UI `witness ui`), automatically redrafting and regression-checking against your feedback until your intent converges.
 4. Locks the confirmed contract (`specs/<Name>.locked.json`), synthesizes and mathematically proves an implementation (`src/<name>.dfy`), and compiles **working, production-ready libraries** for **Python, TypeScript/JS, Rust (+ C-ABI `.h`), C# (.NET), and Go**.
 
+<p align="center">
+  <img src="docs/assets/witness-hero.gif" alt="Witness 42-second walkthrough: plain English banking overdraft rule -> Z3 edge-case interview -> 1-attempt Dafny proof -> 6 compiled languages -> 0.00s cached CI" width="100%">
+</p>
+
+*42-second walkthrough: plain English rule → Z3 catches a hidden overdrawn-deposit lockout bug → 1-attempt proof → 6 compiled host languages → `0.00s` cached local CI ([download 1280×720 HD MP4](docs/assets/witness-hero.mp4)).*
+
 ---
 
 ## Quickstart (2 Minutes)
@@ -127,6 +133,12 @@ Measured baseline on the 12-case corpus:
 - **Synthesis (`gemini-4-neon`):** **100.0%** first-pass (12/12, including relational `stable_sort_pairs`), 0 anti-cheat/vacuity failures.
 - **Adversarial Critique (`gemini-4-hydrogen`):** 100.0% gate precision / 95.7% recall (`concrete`), 86.2% precision / 95.7% recall (`symbolic`), **100.0% combined recall (23/23 planted traps)** in `hybrid` mode.
 - **Oracle Convergence:** **100.0%** (2/2), automatically detecting and redrafting cliff-vs-marginal tax ambiguity in 2 rounds.
+
+![Hybrid concrete + Z3 symbolic critique reaches 100% trap recall](docs/assets/chart_01_critique_recall_and_gate.png)
+
+![100% first-pass sound formalization with zero cheats or vacuous specs](docs/assets/chart_02_synthesis_by_tier.png)
+
+![One-time 2-minute interview; $0.00 incremental local CI forever](docs/assets/chart_03_economics_and_ci.png)
 
 ---
 
