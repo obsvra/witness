@@ -12,7 +12,7 @@ that completely hide Dafny runtime internals (`_dafny.Int`, `Sequence`,
           `src/compiled.rs` + bundled `runtime/`) with native `i64`, `bool`,
           `String`/`&str`, `Vec<T>`, tuples, `pub enum` / `pub struct`, plus
           optional C-ABI `extern "C"` FFI + `<snake>.h` header for scalar and
-          scalar-tuple functions (ready for C/C++ and SpiceGrinder linking).
+          scalar-tuple functions (ready for C/C++ linking).
   - `cs`: Self-contained .NET class library (`<Method>.csproj` + `<Method>.cs`
           + `DafnyCompiled.cs`) with native `long`, `bool`, `string`, `T[]`,
           ValueTuples, `enum`, `readonly record struct`, and `abstract record`
