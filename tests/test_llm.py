@@ -9,8 +9,11 @@ from witness.critique import critique_spec
 from witness.draft import DraftSpec, draft_spec
 from witness.implement import _generate_candidate
 from witness.llm import (
+    DEFAULT_LOCAL_API_KEY,
+    DEFAULT_LOCAL_BASE_URL,
     GEMINI_STAGE_DEFAULTS,
     StructuredRequest,
+    _build_client,
     call_structured,
     infer_provider,
     resolve_stage_config,
@@ -273,6 +276,158 @@ class TestGeminiStructuredRouting(unittest.TestCase):
         with patch("witness.llm.load_env"), patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(KeyError):
                 call_structured(req)
+
+
+class _FakeChatMessage:
+    def __init__(self, content: str | None = None, tool_calls: list | None = None):
+        self.content = content
+        self.tool_calls = tool_calls
+
+
+class _FakeChatChoice:
+    def __init__(self, message: _FakeChatMessage):
+        self.message = message
+
+
+class _FakeChatCompletion:
+    def __init__(self, message: _FakeChatMessage):
+        self.choices = [_FakeChatChoice(message)]
+
+
+class _FakeToolCallFn:
+    def __init__(self, arguments: str):
+        self.arguments = arguments
+
+
+class _FakeToolCall:
+    def __init__(self, arguments: str):
+        self.function = _FakeToolCallFn(arguments)
+
+
+class _FakeOpenAIChatCompletions:
+    def __init__(self, handler):
+        self._handler = handler
+        self.calls: list[dict] = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        return self._handler(kwargs, len(self.calls))
+
+
+class _FakeOpenAIChat:
+    def __init__(self, handler):
+        self.completions = _FakeOpenAIChatCompletions(handler)
+
+
+class _FakeOpenAIClient:
+    def __init__(self, handler):
+        self.chat = _FakeOpenAIChat(handler)
+
+
+class TestLocalAndOpenAIBaseUrlRouting(unittest.TestCase):
+    def test_infers_local_and_openai_slugs(self):
+        self.assertEqual(infer_provider("ollama/qwen3-coder:32b"), "local")
+        self.assertEqual(infer_provider("local/deepseek-r1:32b"), "local")
+        self.assertEqual(infer_provider("gpt-4o"), "openai")
+        self.assertEqual(infer_provider("gpt-5"), "openai")
+        self.assertEqual(infer_provider("o3-mini"), "openai")
+        self.assertEqual(infer_provider("o4-mini"), "openai")
+        self.assertEqual(infer_provider("custom-model", "ollama"), "local")
+        self.assertEqual(infer_provider("custom-model", "local"), "local")
+
+    def test_build_client_local_defaults_and_env_overrides(self):
+        with patch("witness.llm.load_env"), patch("openai.OpenAI") as mock_openai:
+            with patch.dict(os.environ, {}, clear=True):
+                _build_client("local")
+            mock_openai.assert_called_with(base_url=DEFAULT_LOCAL_BASE_URL, api_key=DEFAULT_LOCAL_API_KEY)
+
+            with patch.dict(
+                os.environ,
+                {"WITNESS_LOCAL_BASE_URL": "http://localhost:1234/v1/", "WITNESS_LOCAL_API_KEY": "lm-key"},
+                clear=True,
+            ):
+                _build_client("local")
+            mock_openai.assert_called_with(base_url="http://localhost:1234/v1", api_key="lm-key")
+
+            with patch.dict(os.environ, {"OLLAMA_HOST": "192.168.1.50:11434"}, clear=True):
+                _build_client("local")
+            mock_openai.assert_called_with(base_url="http://192.168.1.50:11434/v1", api_key=DEFAULT_LOCAL_API_KEY)
+
+            with patch.dict(os.environ, {"OLLAMA_HOST": "http://mac-studio.local:11434/"}, clear=True):
+                _build_client("local")
+            mock_openai.assert_called_with(
+                base_url="http://mac-studio.local:11434/v1",
+                api_key=DEFAULT_LOCAL_API_KEY,
+            )
+
+    def test_build_client_openai_custom_base_url(self):
+        with patch("witness.llm.load_env"), patch("openai.OpenAI") as mock_openai:
+            with patch.dict(os.environ, {"WITNESS_OPENAI_BASE_URL": "https://gateway.example/v1"}, clear=True):
+                _build_client("openai")
+            mock_openai.assert_called_with(base_url="https://gateway.example/v1", api_key=DEFAULT_LOCAL_API_KEY)
+
+    def test_resolve_stage_config_local_default_and_auto_detect(self):
+        with patch.dict(
+            os.environ,
+            {"WITNESS_DEFAULT_PROVIDER": "ollama", "WITNESS_LOCAL_MODEL": "qwen3-coder:32b"},
+            clear=True,
+        ):
+            cfg = resolve_stage_config(1, default_model="claude-sonnet-5")
+        self.assertEqual((cfg.provider, cfg.model), ("local", "qwen3-coder:32b"))
+
+        with patch.dict(os.environ, {"WITNESS_LOCAL_MODEL": "qwen3-coder:32b"}, clear=True):
+            cfg_auto = resolve_stage_config(1, default_model="claude-sonnet-5", auto_detect_key=True)
+        self.assertEqual((cfg_auto.provider, cfg_auto.model), ("local", "qwen3-coder:32b"))
+
+    def test_local_draft_spec_uses_json_schema_strips_prefix_and_think_tags(self):
+        client = _FakeOpenAIClient(
+            lambda kwargs, _: _FakeChatCompletion(
+                _FakeChatMessage(
+                    content=(
+                        "<think>reasoning about nat doubling</think>\n"
+                        "```json\n" + json.dumps(SAMPLE_DRAFT_PAYLOAD) + "\n```"
+                    )
+                )
+            )
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            spec = draft_spec("double a natural number", model="ollama/qwen3-coder:32b", client=client)
+
+        self.assertEqual(spec.method_name, "Double")
+        call_kwargs = client.chat.completions.calls[0]
+        self.assertEqual(call_kwargs["model"], "qwen3-coder:32b")
+        self.assertEqual(call_kwargs["response_format"]["type"], "json_schema")
+        self.assertNotIn("tool_choice", call_kwargs)
+
+    def test_local_falls_back_to_json_object_when_json_schema_unsupported(self):
+        def _handler(kwargs, call_num):
+            if call_num == 1:
+                raise RuntimeError("response_format json_schema is not supported by this backend")
+            return _FakeChatCompletion(_FakeChatMessage(content=json.dumps(SAMPLE_DRAFT_PAYLOAD)))
+
+        client = _FakeOpenAIClient(_handler)
+        with patch.dict(os.environ, {}, clear=True):
+            spec = draft_spec("double a natural number", model="local/llama-3.3-70b", client=client)
+
+        self.assertEqual(spec.method_name, "Double")
+        self.assertEqual(len(client.chat.completions.calls), 2)
+        self.assertEqual(client.chat.completions.calls[0]["response_format"]["type"], "json_schema")
+        self.assertEqual(client.chat.completions.calls[1]["response_format"], {"type": "json_object"})
+
+    def test_local_tool_choice_override(self):
+        client = _FakeOpenAIClient(
+            lambda kwargs, _: _FakeChatCompletion(
+                _FakeChatMessage(tool_calls=[_FakeToolCall(json.dumps(SAMPLE_DRAFT_PAYLOAD))])
+            )
+        )
+        with patch.dict(os.environ, {"WITNESS_LOCAL_STRUCTURED_MODE": "tool_choice"}, clear=True):
+            spec = draft_spec("double a natural number", model="ollama/qwen3-coder:32b", client=client)
+
+        self.assertEqual(spec.method_name, "Double")
+        call_kwargs = client.chat.completions.calls[0]
+        self.assertEqual(call_kwargs["model"], "qwen3-coder:32b")
+        self.assertEqual(call_kwargs["tool_choice"]["type"], "function")
+        self.assertNotIn("response_format", call_kwargs)
 
 
 if __name__ == "__main__":

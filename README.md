@@ -36,7 +36,7 @@ pip install -e .
 cp .env.example .env
 ```
 
-Witness is **provider-agnostic** — configure **Google Gemini**, **Anthropic**, **OpenAI**, or **OpenRouter** (and freely mix model families across drafting and adversarial critique):
+Witness is **provider-agnostic** — configure **Google Gemini**, **Anthropic**, **OpenAI**, **OpenRouter**, or **local models (Ollama, LM Studio, vLLM, llama.cpp, MLX)**, and freely mix model families across drafting and adversarial critique:
 
 ```dotenv
 # Example: Gemini Developer API
@@ -47,7 +47,16 @@ WITNESS_STAGE6_MODEL=gemini-4-neon
 WITNESS_STAGE2_THINKING_BUDGET=1024
 ```
 
-*(Provider routing is inferred automatically from the model slug: `gemini-*`, `claude-*`, `gpt-*`, or `org/model` for OpenRouter.)*
+Or run **100% locally** with Ollama (`http://localhost:11434/v1` by default, or any OpenAI-compatible server via `WITNESS_LOCAL_BASE_URL`):
+
+```dotenv
+# Example: Local Ollama (uses response_format: json_schema by default)
+WITNESS_STAGE1_MODEL=ollama/qwen3-coder:32b
+WITNESS_STAGE2_MODEL=ollama/qwen3:14b
+WITNESS_STAGE6_MODEL=ollama/qwen3-coder:32b
+```
+
+*(Provider routing is inferred automatically from the model slug: `gemini-*`, `claude-*`, `gpt-*`/`o1*`/`o3*`/`o4*`, `ollama/*` or `local/*`, or `org/model` for OpenRouter.)*
 
 ### 3. Launch the Local Verification Studio (`witness ui`)
 ```bash

@@ -39,6 +39,7 @@ from witness.converge import DEFAULT_MAX_ROUNDS, converge_spec
 from witness.envfile import load_env
 from witness.fuzz import fuzz_against_spec, load_fuzz_spec, spec_path_for
 from witness.implement import implement_and_verify
+from witness.llm import CLI_PROVIDER_CHOICES
 from witness.lock import load_locked_spec, lock_spec, write_locked_spec
 from witness.manifest import discover_manifest, load_manifest
 from witness.repo_verify import (
@@ -376,7 +377,7 @@ def main(argv: list[str] | None = None) -> int:
     draft_parser.add_argument("requirement", type=str)
     draft_parser.add_argument(
         "--provider",
-        choices=("gemini", "anthropic", "openrouter", "openai"),
+        choices=CLI_PROVIDER_CHOICES,
         default=None,
         help="Override the LLM provider for all stages (default: inferred from stage model/env)",
     )
@@ -426,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
     triage_parser.add_argument("requirement", type=str)
     triage_parser.add_argument(
         "--provider",
-        choices=("gemini", "anthropic", "openrouter", "openai"),
+        choices=CLI_PROVIDER_CHOICES,
         default=None,
         help="Override the LLM provider (default: inferred from stage 1 model/env)",
     )
