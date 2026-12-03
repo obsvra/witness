@@ -142,6 +142,7 @@ Measured baseline on the 12-case corpus:
 - **Synthesis (`gemini-4-neon`):** **100.0%** first-pass (12/12, including relational `stable_sort_pairs`), 0 anti-cheat/vacuity failures.
 - **Adversarial Critique (`gemini-4-hydrogen`):** 100.0% gate precision / 95.7% recall (`concrete`), 86.2% precision / 95.7% recall (`symbolic`), **100.0% combined recall (23/23 planted traps)** in `hybrid` mode.
 - **Oracle Convergence:** **100.0%** (2/2), automatically detecting and redrafting cliff-vs-marginal tax ambiguity in 2 rounds.
+- **Weak-Proposer Gate Stress Test (`ollama/bonsai-8b:latest`, 1.2 GB Q2_0):** Passed `response_format: json_schema` in `34.29s`, hallucinated `nat<int>` and English prose in `ensures`, and was stopped deterministically in `3.25s` by Dafny 4.11 before reaching critique or locking — see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#21-empirical-stress-test-soundness-under-weak-proposers).
 
 ![Hybrid concrete + Z3 symbolic critique reaches 100% trap recall](docs/assets/chart_01_critique_recall_and_gate.png)
 

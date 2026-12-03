@@ -54,9 +54,44 @@ flowchart TD
 Witness routes each stage (`1`, `2`, `6`) independently by configuration (`WITNESS_STAGE{1,2,6}_MODEL` / `WITNESS_STAGE{1,2,6}_PROVIDER`):
 - **Google Gemini Developer API** (`google-genai`, native JSON schema + bounded thinking budget with `MAX_TOKENS` recovery)
 - **Anthropic** (`anthropic`, forced structured `tool_choice`)
-- **OpenAI & OpenRouter** (`openai`, forced function calling with transient retry)
+- **OpenAI & OpenRouter** (`openai`, forced function calling with transient retry; supports custom gateways via `WITNESS_OPENAI_BASE_URL` / `OPENAI_BASE_URL`)
+- **Local OpenAI-Compatible Servers** (`ollama/<model>` or `local/<model>`, defaulting to Ollama `http://localhost:11434/v1` or `WITNESS_LOCAL_BASE_URL` / `OLLAMA_HOST`, using `response_format: json_schema` with `json_object` fallback and `<think>` block stripping — compatible with Ollama, LM Studio, vLLM, `llama.cpp`, and MLX)
 
 Running different model families for drafting (Stage 1) and adversarial critique (Stage 2) helps prevent shared blind spots.
+
+### 2.1 Empirical Stress Test: Soundness Under Weak Proposers
+
+> **A weaker model does not lower Witness's soundness bar — it only lowers throughput.**
+
+To stress-test the untrusted-proposer model behind the local `ollama/<model>` adapter, we ran Stage 1 (`draft_spec`) on an intentionally tiny, heavily quantized local model (`bonsai-8b:latest`, `1.2 GB`, Q2_0) over local Ollama using the prompt:
+
+> *"Given a non-negative integer fee in cents and a maximum cap in cents, return the smaller of the fee and the cap."*
+
+Strict `response_format: json_schema` succeeded on the wire in `34.29s` — structurally, the API returned a completely valid `DraftSpec` JSON payload. Inside that payload, however, the quantized model hallucinated both an invalid generic type (`nat<int>`) and raw English prose inside a postcondition:
+
+```dafny
+method getFeeCapLimit(fee: nat<int>, cap: nat<int>) returns (limit: nat<int>)
+  requires fee >= 0
+  requires cap >= 0
+  ensures returns the smaller of the fee and the cap
+{
+  // implementation goes here -- stage [6], not this stage
+}
+```
+
+Before that draft could reach adversarial critique, human review, or spec locking, `check_draft_syntax` (`witness/syntax_gate.py`) ran deterministic anti-cheat scanning and Dafny 4.11 resolution (`3.25s`, zero LLM calls) and blocked it cold:
+
+```text
+passed = False  (3.25s, 0 anti-cheat violations)
+  draft.dfy(1,30): Error: closeparen expected
+    method getFeeCapLimit(fee: nat<int>, cap: nat<int>) returns (limit: nat<int>)
+                                  ^
+  draft.dfy(4,10): Error: invalid UnaryExpression
+    ensures returns the smaller of the fee and the cap
+            ^
+```
+
+Strict schema decoding guarantees JSON formatting, not semantic soundness. Placing a deterministic verifier gate behind every model proposal means underpowered or off-distribution weights fail loudly in Stage 1 instead of silently shipping bogus contracts.
 
 ---
 
