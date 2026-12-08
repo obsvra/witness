@@ -1,18 +1,25 @@
 """Unit tests for Unit 1: unified LLM provider adapter and Gemini routing."""
 
+import io
 import json
 import os
+import sys
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from witness.critique import critique_spec
 from witness.draft import DraftSpec, draft_spec
 from witness.implement import _generate_candidate
 from witness.llm import (
+    BEDROCK_STAGE_DEFAULTS,
+    DEFAULT_BEDROCK_REGION,
     DEFAULT_LOCAL_API_KEY,
     DEFAULT_LOCAL_BASE_URL,
     GEMINI_STAGE_DEFAULTS,
     StructuredRequest,
+    _BedrockBearerClient,
+    _BedrockHTTPError,
     _build_client,
     call_structured,
     infer_provider,
@@ -428,6 +435,226 @@ class TestLocalAndOpenAIBaseUrlRouting(unittest.TestCase):
         self.assertEqual(call_kwargs["model"], "qwen3-coder:32b")
         self.assertEqual(call_kwargs["tool_choice"]["type"], "function")
         self.assertNotIn("response_format", call_kwargs)
+
+
+class _FakeBedrockClient:
+    def __init__(self, handler):
+        self._handler = handler
+        self.calls: list[dict] = []
+
+    def converse(self, **kwargs):
+        self.calls.append(kwargs)
+        return self._handler(kwargs, len(self.calls))
+
+
+class _FakeURLResponse:
+    def __init__(self, payload: dict):
+        self._raw = json.dumps(payload).encode("utf-8")
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+
+class TestBedrockRouting(unittest.TestCase):
+    def test_infers_bedrock_models_and_preserves_openrouter(self):
+        self.assertEqual(infer_provider("bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0"), "bedrock")
+        self.assertEqual(infer_provider("us.anthropic.claude-sonnet-4-5-20250929-v1:0"), "bedrock")
+        self.assertEqual(infer_provider("eu.anthropic.claude-haiku-4-5-20251001-v1:0"), "bedrock")
+        self.assertEqual(infer_provider("amazon.nova-pro-v1:0"), "bedrock")
+        self.assertEqual(infer_provider("meta.llama3-3-70b-instruct-v1:0"), "bedrock")
+        self.assertEqual(
+            infer_provider("arn:aws:bedrock:us-east-1:123456789012:inference-profile/my-profile"),
+            "bedrock",
+        )
+        self.assertEqual(infer_provider("custom-bedrock-profile", "bedrock"), "bedrock")
+        self.assertEqual(infer_provider("custom-bedrock-profile", "aws"), "bedrock")
+        # OpenRouter uses slash-delimited org/model slugs and must stay distinct.
+        self.assertEqual(infer_provider("anthropic/claude-3.5-sonnet"), "openrouter")
+        self.assertEqual(infer_provider("deepseek/deepseek-r1"), "openrouter")
+
+    def test_resolve_stage_config_bedrock_default_and_auto_detect(self):
+        with patch.dict(os.environ, {"WITNESS_DEFAULT_PROVIDER": "bedrock"}, clear=True):
+            cfg = resolve_stage_config(1, default_model="claude-sonnet-5")
+        self.assertEqual((cfg.provider, cfg.model), ("bedrock", BEDROCK_STAGE_DEFAULTS[1]))
+
+        with patch.dict(
+            os.environ,
+            {"WITNESS_DEFAULT_PROVIDER": "aws", "WITNESS_BEDROCK_MODEL": "amazon.nova-pro-v1:0"},
+            clear=True,
+        ):
+            cfg_custom = resolve_stage_config(2, default_model="claude-sonnet-5")
+        self.assertEqual((cfg_custom.provider, cfg_custom.model), ("bedrock", "amazon.nova-pro-v1:0"))
+
+        with patch.dict(os.environ, {"AWS_BEARER_TOKEN_BEDROCK": "brtk-test-token"}, clear=True):
+            cfg_auto = resolve_stage_config(2, default_model="claude-sonnet-5", auto_detect_key=True)
+        self.assertEqual((cfg_auto.provider, cfg_auto.model), ("bedrock", BEDROCK_STAGE_DEFAULTS[2]))
+
+    def test_bedrock_converse_strips_prefix_and_returns_tool_use_input(self):
+        client = _FakeBedrockClient(
+            lambda kwargs, _: {
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"toolUse": {"name": "emit_spec", "input": SAMPLE_DRAFT_PAYLOAD}}],
+                    }
+                }
+            }
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            spec = draft_spec(
+                "double a natural number",
+                model="bedrock/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                client=client,
+            )
+
+        self.assertEqual(spec.method_name, "Double")
+        call_kwargs = client.calls[0]
+        self.assertEqual(call_kwargs["modelId"], "us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+        self.assertEqual(call_kwargs["toolConfig"]["tools"][0]["toolSpec"]["name"], "submit_draft_spec")
+        self.assertEqual(call_kwargs["toolConfig"]["toolChoice"], {"tool": {"name": "submit_draft_spec"}})
+
+    def test_bedrock_falls_back_to_json_prompt_when_tool_choice_unsupported(self):
+        def _handler(kwargs, call_num):
+            if call_num == 1:
+                raise _BedrockHTTPError(400, "ValidationException: Model does not support toolChoice")
+            return {
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "text": (
+                                    "<think>checking schema</think>\n"
+                                    "```json\n" + json.dumps(SAMPLE_DRAFT_PAYLOAD) + "\n```"
+                                )
+                            }
+                        ],
+                    }
+                }
+            }
+
+        client = _FakeBedrockClient(_handler)
+        spec = draft_spec("double a natural number", model="meta.llama3-3-70b-instruct-v1:0", client=client)
+
+        self.assertEqual(spec.method_name, "Double")
+        self.assertEqual(len(client.calls), 2)
+        self.assertIn("toolConfig", client.calls[0])
+        self.assertNotIn("toolConfig", client.calls[1])
+        self.assertIn("JSON Schema", client.calls[1]["system"][0]["text"])
+
+    def test_bedrock_retries_on_throttling_error(self):
+        def _handler(kwargs, call_num):
+            if call_num < 3:
+                raise _BedrockHTTPError(429, "ThrottlingException: Rate exceeded")
+            return {
+                "output": {
+                    "message": {
+                        "role": "assistant",
+                        "content": [{"toolUse": {"name": "t", "input": {"ok": True}}}],
+                    }
+                }
+            }
+
+        sleeps: list[float] = []
+        client = _FakeBedrockClient(_handler)
+        req = StructuredRequest(
+            system_prompt="sys",
+            user_content="user",
+            tool_name="t",
+            tool_description="d",
+            json_schema={"type": "object"},
+            model="amazon.nova-pro-v1:0",
+        )
+        res = call_structured(req, client=client, sleep_fn=sleeps.append)
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(len(client.calls), 3)
+        self.assertEqual(sleeps, [2, 4])
+
+    def test_bedrock_bearer_client_http_transport_and_error_wrapping(self):
+        captured: dict = {}
+
+        def _fake_urlopen(req, timeout=None, context=None):
+            captured["url"] = req.full_url
+            captured["auth"] = req.get_header("Authorization")
+            captured["content_type"] = req.get_header("Content-type")
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeURLResponse({"output": {"message": {"content": [{"text": '{"ok": true}'}]}}})
+
+        client = _BedrockBearerClient(token="brtk-secret", region="us-west-2")
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            out = client.converse(modelId="us.anthropic.claude-sonnet-4-5-20250929-v1:0", messages=[])
+
+        self.assertEqual(
+            captured["url"],
+            "https://bedrock-runtime.us-west-2.amazonaws.com/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/converse",
+        )
+        self.assertEqual(captured["auth"], "Bearer brtk-secret")
+        self.assertEqual(captured["content_type"], "application/json")
+        self.assertEqual(captured["body"], {"messages": []})
+        self.assertIn("output", out)
+
+        custom_client = _BedrockBearerClient(
+            token="brtk-secret",
+            region="us-east-1",
+            endpoint_url="https://bedrock.internal.example/",
+        )
+        http_err = urllib.error.HTTPError(
+            "https://bedrock.internal.example/model/x/converse",
+            429,
+            "Too Many Requests",
+            hdrs=None,
+            fp=io.BytesIO(b'{"message":"ThrottlingException"}'),
+        )
+        try:
+            with patch("urllib.request.urlopen", side_effect=http_err):
+                with self.assertRaises(_BedrockHTTPError) as ctx:
+                    custom_client.converse(modelId="amazon.nova-pro-v1:0")
+        finally:
+            http_err.close()
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertIn("ThrottlingException", ctx.exception.body)
+
+    def test_build_client_bedrock_bearer_boto3_and_missing_deps(self):
+        with patch("witness.llm.load_env"):
+            with patch.dict(
+                os.environ,
+                {
+                    "AWS_BEARER_TOKEN_BEDROCK": "brtk-live",
+                    "AWS_REGION": "us-east-2",
+                    "WITNESS_BEDROCK_ENDPOINT_URL": "https://vpce.example",
+                },
+                clear=True,
+            ):
+                bearer_client = _build_client("bedrock")
+            self.assertIsInstance(bearer_client, _BedrockBearerClient)
+            self.assertEqual(bearer_client.region, "us-east-2")
+            self.assertEqual(bearer_client.endpoint_url, "https://vpce.example")
+
+            fake_boto_client = object()
+            captured_boto_calls: list[tuple] = []
+
+            class _FakeBoto3:
+                @staticmethod
+                def client(service_name, **kwargs):
+                    captured_boto_calls.append((service_name, kwargs))
+                    return fake_boto_client
+
+            with patch.dict(os.environ, {}, clear=True), patch.dict(sys.modules, {"boto3": _FakeBoto3()}):
+                iam_client = _build_client("bedrock")
+            self.assertIs(iam_client, fake_boto_client)
+            self.assertEqual(captured_boto_calls, [("bedrock-runtime", {"region_name": DEFAULT_BEDROCK_REGION})])
+
+            with patch.dict(os.environ, {}, clear=True), patch.dict(sys.modules, {"boto3": None}):
+                with self.assertRaises(ImportError) as exc_ctx:
+                    _build_client("bedrock")
+            self.assertIn("boto3", str(exc_ctx.exception))
+            self.assertIn("AWS_BEARER_TOKEN_BEDROCK", str(exc_ctx.exception))
 
 
 if __name__ == "__main__":

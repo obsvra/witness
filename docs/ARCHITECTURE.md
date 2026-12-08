@@ -56,6 +56,7 @@ Witness routes each stage (`1`, `2`, `6`) independently by configuration (`WITNE
 - **Google Gemini Developer API** (`google-genai`, native JSON schema + bounded thinking budget with `MAX_TOKENS` recovery)
 - **Anthropic** (`anthropic`, forced structured `tool_choice`)
 - **OpenAI & OpenRouter** (`openai`, forced function calling with transient retry; supports custom gateways via `WITNESS_OPENAI_BASE_URL` / `OPENAI_BASE_URL`)
+- **Amazon Bedrock** (`bedrock/<modelId>` or `us.anthropic.*` / `amazon.nova-*` / `meta.*` via Converse API forced `toolConfig`/`toolChoice` with JSON-prompt fallback and throttling retry; supports zero-dependency Bedrock API keys via `AWS_BEARER_TOKEN_BEDROCK` or standard AWS IAM/SSO via optional `boto3`)
 - **Local OpenAI-Compatible Servers** (`ollama/<model>` or `local/<model>`, defaulting to Ollama `http://localhost:11434/v1` or `WITNESS_LOCAL_BASE_URL` / `OLLAMA_HOST`, using `response_format: json_schema` with `json_object` fallback and `<think>` block stripping — compatible with Ollama, LM Studio, vLLM, `llama.cpp`, and MLX)
 
 Running different model families for drafting (Stage 1) and adversarial critique (Stage 2) helps prevent shared blind spots.

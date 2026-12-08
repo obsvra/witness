@@ -36,7 +36,7 @@ pip install -e .
 cp .env.example .env
 ```
 
-Witness is **provider-agnostic** — configure **Google Gemini**, **Anthropic**, **OpenAI**, **OpenRouter**, or **local models (Ollama, LM Studio, vLLM, llama.cpp, MLX)**, and freely mix model families across drafting and adversarial critique:
+Witness is **provider-agnostic** — configure **Google Gemini**, **Anthropic**, **OpenAI**, **OpenRouter**, **Amazon Bedrock**, or **local models (Ollama, LM Studio, vLLM, llama.cpp, MLX)**, and freely mix model families across drafting and adversarial critique:
 
 ```dotenv
 # Example: Gemini Developer API
@@ -45,6 +45,17 @@ WITNESS_STAGE1_MODEL=gemini-4-neon
 WITNESS_STAGE2_MODEL=gemini-4-hydrogen
 WITNESS_STAGE6_MODEL=gemini-4-neon
 WITNESS_STAGE2_THINKING_BUDGET=1024
+```
+
+Or run on **Amazon Bedrock** with a zero-dependency Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`) or AWS IAM/SSO (`pip install 'witness-verify[bedrock]'`):
+
+```dotenv
+# Example: Amazon Bedrock (Converse API)
+AWS_BEARER_TOKEN_BEDROCK=your-bedrock-api-key
+AWS_REGION=us-east-1
+WITNESS_STAGE1_MODEL=us.anthropic.claude-sonnet-4-5-20250929-v1:0
+WITNESS_STAGE2_MODEL=us.anthropic.claude-haiku-4-5-20251001-v1:0
+WITNESS_STAGE6_MODEL=us.anthropic.claude-sonnet-4-5-20250929-v1:0
 ```
 
 Or run **100% locally** with Ollama (`http://localhost:11434/v1` by default, or any OpenAI-compatible server via `WITNESS_LOCAL_BASE_URL`):
@@ -56,7 +67,7 @@ WITNESS_STAGE2_MODEL=ollama/qwen3:14b
 WITNESS_STAGE6_MODEL=ollama/qwen3-coder:32b
 ```
 
-*(Provider routing is inferred automatically from the model slug: `gemini-*`, `claude-*`, `gpt-*`/`o1*`/`o3*`/`o4*`, `ollama/*` or `local/*`, or `org/model` for OpenRouter.)*
+*(Provider routing is inferred automatically from the model slug: `gemini-*`, `claude-*`, `gpt-*`/`o1*`/`o3*`/`o4*`, `bedrock/*` or `us.anthropic.*`/`amazon.nova-*`/`meta.*`, `ollama/*` or `local/*`, or `org/model` for OpenRouter.)*
 
 ### 3. Launch the Local Verification Studio (`witness ui`)
 ```bash

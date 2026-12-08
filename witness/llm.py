@@ -1,10 +1,11 @@
 """Unified structured-output LLM adapter for Witness pipeline stages.
 
-Decouples stages [1], [2], and [6] from any single vendor SDK so each stage
+Decouples stages [0], [1], [2], and [6] from any single vendor SDK so each stage
 can route independently to:
   - Google Gemini Developer API (`google-genai`, `GOOGLE_API_KEY` or `GEMINI_API_KEY`)
   - Anthropic (`anthropic`, `ANTHROPIC_API_KEY`)
   - OpenRouter / OpenAI (`openai`, `OPENROUTER_API_KEY` or `OPENAI_API_KEY`, with optional `WITNESS_OPENAI_BASE_URL` / `OPENAI_BASE_URL`)
+  - Amazon Bedrock (`bedrock/<modelId>` or `us.anthropic.*` / `amazon.nova-*` / `meta.*` via Bedrock Converse API; zero-dependency Bearer token via `AWS_BEARER_TOKEN_BEDROCK` / `WITNESS_BEDROCK_API_KEY` or standard AWS IAM/SSO via optional `boto3`)
   - Local OpenAI-compatible servers (`ollama/<model>`, `local/<model>`, `WITNESS_LOCAL_BASE_URL` or `OLLAMA_HOST`, defaulting to Ollama `http://localhost:11434/v1` — compatible with Ollama, LM Studio, vLLM, llama.cpp, and MLX)
 
 Design goals:
@@ -14,13 +15,15 @@ Design goals:
   Gemini uses `response_mime_type="application/json"` + `response_json_schema`
   (with optional `thinking_budget` and `cached_content`), Anthropic uses forced
   `tool_choice`, OpenAI/OpenRouter uses forced function calling with retry
-  on transient empty-choices responses, and local models default to structured
-  `response_format` (`json_schema` with `json_object` fallback, or optional
-  `WITNESS_LOCAL_STRUCTURED_MODE=tool_choice`).
+  on transient empty-choices responses, Amazon Bedrock uses Converse API
+  `toolConfig` + forced `toolChoice` (with JSON-prompt fallback for models that
+  reject `toolChoice` and throttling retry), and local models default to
+  structured `response_format` (`json_schema` with `json_object` fallback, or
+  optional `WITNESS_LOCAL_STRUCTURED_MODE=tool_choice`).
 - Full backward compatibility with existing duck-typed test fakes: passing a
   fake client with `.messages` (Anthropic), `.chat` (OpenAI/OpenRouter/Local),
-  `.models` (Gemini), or `.call_structured` (adapter protocol) routes cleanly
-  without requiring live credentials.
+  `.models` (Gemini), `.converse` (Amazon Bedrock), or `.call_structured`
+  (adapter protocol) routes cleanly without requiring live credentials.
 """
 
 from __future__ import annotations
@@ -28,7 +31,11 @@ from __future__ import annotations
 import json
 import os
 import re
+import ssl
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -37,6 +44,9 @@ from witness.envfile import load_env
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_LOCAL_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_LOCAL_API_KEY = "local"
+DEFAULT_BEDROCK_REGION = "us-east-1"
+MAX_BEDROCK_THROTTLE_RETRIES = 3
+BEDROCK_RETRY_DELAY_SECONDS = 2
 MAX_OPENAI_EMPTY_RETRIES = 3
 OPENAI_RETRY_DELAY_SECONDS = 2
 GEMINI_MIN_OUTPUT_TOKENS = 16384
@@ -44,6 +54,9 @@ GEMINI_DEFAULT_THINKING_BUDGET = 4096
 GEMINI_FALLBACK_THINKING_BUDGET = 1024
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _OPENAI_SLUG_RE = re.compile(r"^(?:gpt-|o[134](?:$|[-.]))")
+_BEDROCK_MODEL_RE = re.compile(
+    r"^(?:(?:us|eu|ap|global)\.)?(?:anthropic|amazon|meta|mistral|deepseek|cohere|ai21|qwen|openai)\."
+)
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 # Empirically validated Gemini Developer API defaults per stage.
@@ -53,9 +66,16 @@ GEMINI_STAGE_DEFAULTS: dict[int, str] = {
     6: "gemini-4-neon",
 }
 
-SUPPORTED_PROVIDERS = ("gemini", "anthropic", "openrouter", "openai", "local")
-_PROVIDER_ALIASES: dict[str, str] = {"ollama": "local"}
-CLI_PROVIDER_CHOICES: tuple[str, ...] = (*SUPPORTED_PROVIDERS, "ollama")
+# Recommended Amazon Bedrock Converse API defaults per stage.
+BEDROCK_STAGE_DEFAULTS: dict[int, str] = {
+    1: "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    2: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    6: "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+}
+
+SUPPORTED_PROVIDERS = ("gemini", "anthropic", "openrouter", "openai", "bedrock", "local")
+_PROVIDER_ALIASES: dict[str, str] = {"ollama": "local", "aws": "bedrock", "aws-bedrock": "bedrock"}
+CLI_PROVIDER_CHOICES: tuple[str, ...] = (*SUPPORTED_PROVIDERS, "ollama", "aws")
 
 
 @dataclass(frozen=True)
@@ -120,6 +140,36 @@ def _resolve_openai_base_url() -> str | None:
     return None
 
 
+def _strip_bedrock_prefix(model: str) -> str:
+    stripped = model.strip()
+    if stripped.lower().startswith("bedrock/"):
+        return stripped[len("bedrock/"):]
+    return stripped
+
+
+def _resolve_bedrock_region() -> str:
+    for env_name in ("WITNESS_BEDROCK_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"):
+        raw = os.environ.get(env_name)
+        if raw and raw.strip():
+            return raw.strip()
+    return DEFAULT_BEDROCK_REGION
+
+
+def _resolve_bedrock_endpoint_url() -> str | None:
+    raw = os.environ.get("WITNESS_BEDROCK_ENDPOINT_URL")
+    if raw and raw.strip():
+        return raw.strip().rstrip("/")
+    return None
+
+
+def _resolve_bedrock_bearer_token() -> str | None:
+    for env_name in ("WITNESS_BEDROCK_API_KEY", "AWS_BEARER_TOKEN_BEDROCK"):
+        raw = os.environ.get(env_name)
+        if raw and raw.strip():
+            return raw.strip()
+    return None
+
+
 def _local_uses_json_schema() -> bool:
     mode = (os.environ.get("WITNESS_LOCAL_STRUCTURED_MODE") or "json_schema").strip().lower()
     return mode not in ("tool_choice", "tools", "function")
@@ -129,11 +179,12 @@ def infer_provider(model: str, explicit_provider: str | None = None) -> str:
     """Determine which SDK provider handles `model`.
 
     An explicit provider always wins; otherwise infer from the model slug:
-      - `ollama/<model>` / `local/<model>` -> "local"
-      - `gemini*` / `models/gemini*`       -> "gemini"
-      - `claude*`                          -> "anthropic"
-      - `gpt-*` / `o1*` / `o3*` / `o4*`    -> "openai"
-      - anything else                      -> "openrouter"
+      - `ollama/<model>` / `local/<model>`          -> "local"
+      - `bedrock/<modelId>` / Bedrock profile IDs    -> "bedrock"
+      - `gemini*` / `models/gemini*`                 -> "gemini"
+      - `claude*`                                    -> "anthropic"
+      - `gpt-*` / `o1*` / `o3*` / `o4*`              -> "openai"
+      - anything else                                -> "openrouter"
     """
     if explicit_provider:
         return _normalize_provider_name(explicit_provider)
@@ -141,6 +192,13 @@ def infer_provider(model: str, explicit_provider: str | None = None) -> str:
     lower = model.strip().lower()
     if lower.startswith("ollama/") or lower.startswith("local/"):
         return "local"
+    if (
+        lower.startswith("bedrock/")
+        or lower.startswith("arn:aws:bedrock:")
+        or lower.startswith("arn:aws-us-gov:bedrock:")
+        or _BEDROCK_MODEL_RE.match(lower)
+    ):
+        return "bedrock"
     if lower.startswith("gemini") or lower.startswith("models/gemini"):
         return "gemini"
     if lower.startswith("claude"):
@@ -203,12 +261,22 @@ def resolve_stage_config(
         )
         if normalized_default_provider == "gemini":
             resolved_model = GEMINI_STAGE_DEFAULTS.get(stage, "gemini-4-neon")
+        elif normalized_default_provider == "bedrock":
+            resolved_model = (
+                (os.environ.get("WITNESS_BEDROCK_MODEL") or "").strip()
+                or BEDROCK_STAGE_DEFAULTS.get(stage, BEDROCK_STAGE_DEFAULTS[1])
+            )
+            explicit_provider = "bedrock"
         elif normalized_default_provider == "local":
             resolved_model = os.environ.get("WITNESS_LOCAL_MODEL") or default_model
             explicit_provider = "local"
         elif auto_detect_key and not effective_default_provider:
             legacy_provider = infer_provider(default_model)
             has_google = bool(os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY"))
+            has_bedrock = bool(
+                _resolve_bedrock_bearer_token()
+                or (os.environ.get("WITNESS_BEDROCK_MODEL") or "").strip()
+            )
             has_legacy_key = (
                 bool(os.environ.get("ANTHROPIC_API_KEY"))
                 if legacy_provider == "anthropic"
@@ -220,6 +288,12 @@ def resolve_stage_config(
             )
             if not has_legacy_key and has_google:
                 resolved_model = GEMINI_STAGE_DEFAULTS.get(stage, "gemini-4-neon")
+            elif not has_legacy_key and has_bedrock:
+                resolved_model = (
+                    (os.environ.get("WITNESS_BEDROCK_MODEL") or "").strip()
+                    or BEDROCK_STAGE_DEFAULTS.get(stage, BEDROCK_STAGE_DEFAULTS[1])
+                )
+                explicit_provider = "bedrock"
             elif not has_legacy_key and (os.environ.get("WITNESS_LOCAL_MODEL") or "").strip():
                 resolved_model = os.environ["WITNESS_LOCAL_MODEL"].strip()
                 explicit_provider = "local"
@@ -248,8 +322,87 @@ def resolve_stage_config(
     )
 
 
+class _BedrockHTTPError(RuntimeError):
+    """HTTP error raised by the Bedrock Bearer-token Converse transport."""
+
+    def __init__(self, status_code: int, body: str):
+        super().__init__(f"Bedrock HTTP {status_code}: {body[:300]}")
+        self.status_code = status_code
+        self.body = body
+
+
+class _BedrockBearerClient:
+    """Zero-dependency HTTPS client for Amazon Bedrock API Keys (`AWS_BEARER_TOKEN_BEDROCK`)."""
+
+    def __init__(
+        self,
+        *,
+        token: str,
+        region: str,
+        endpoint_url: str | None = None,
+        timeout: float = 120.0,
+    ):
+        self.token = token
+        self.region = region
+        self.endpoint_url = endpoint_url.rstrip("/") if endpoint_url else None
+        self.timeout = timeout
+
+    def converse(self, *, modelId: str, **body: Any) -> dict[str, Any]:
+        base_url = self.endpoint_url or f"https://bedrock-runtime.{self.region}.amazonaws.com"
+        encoded_model = urllib.parse.quote(modelId, safe="")
+        url = f"{base_url}/model/{encoded_model}/converse"
+        payload = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
+        try:
+            import certifi
+
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+        except ImportError:
+            ssl_context = ssl.create_default_context()
+
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=ssl_context) as resp:
+                raw = resp.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace") if exc.fp is not None else str(exc)
+            raise _BedrockHTTPError(exc.code, detail) from exc
+
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Expected JSON object from Bedrock Converse API, got {type(parsed).__name__}")
+        return parsed
+
+
 def _build_client(provider: str) -> Any:
     load_env()
+    if provider == "bedrock":
+        region = _resolve_bedrock_region()
+        endpoint_url = _resolve_bedrock_endpoint_url()
+        token = _resolve_bedrock_bearer_token()
+        if token:
+            return _BedrockBearerClient(token=token, region=region, endpoint_url=endpoint_url)
+        try:
+            import boto3
+        except ImportError as exc:
+            raise ImportError(
+                "Amazon Bedrock IAM authentication requires `boto3` "
+                "(`pip install 'witness-verify[bedrock]'` or `pip install boto3`), "
+                "or set AWS_BEARER_TOKEN_BEDROCK for zero-dependency Bedrock API key authentication."
+            ) from exc
+        kwargs: dict[str, Any] = {"region_name": region}
+        if endpoint_url:
+            kwargs["endpoint_url"] = endpoint_url
+        return boto3.client("bedrock-runtime", **kwargs)
+
     if provider == "gemini":
         from google import genai
 
@@ -560,20 +713,133 @@ def _call_gemini(request: StructuredRequest, client: Any) -> dict[str, Any]:
     raise last_error
 
 
+def _is_bedrock_retryable_error(exc: Exception) -> bool:
+    if isinstance(exc, _BedrockHTTPError) and exc.status_code in (429, 500, 502, 503, 504):
+        return True
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        code = str(response.get("Error", {}).get("Code", ""))
+        if code in (
+            "ThrottlingException",
+            "ServiceUnavailableException",
+            "InternalServerException",
+            "ModelTimeoutException",
+        ):
+            return True
+    err_lower = str(exc).lower()
+    return (
+        "throttlingexception" in err_lower
+        or "too many requests" in err_lower
+        or "rate exceeded" in err_lower
+    )
+
+
+def _is_bedrock_tool_choice_unsupported(exc: Exception) -> bool:
+    err_lower = str(exc).lower()
+    if isinstance(exc, _BedrockHTTPError) and exc.status_code != 400:
+        return False
+    return (
+        "toolchoice" in err_lower
+        or "tool choice" in err_lower
+        or "toolconfig" in err_lower
+        or "does not support tool" in err_lower
+        or ("tool use" in err_lower and ("not support" in err_lower or "unsupported" in err_lower))
+    )
+
+
+def _call_bedrock(
+    request: StructuredRequest,
+    client: Any,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
+    wire_model = _strip_bedrock_prefix(request.model)
+    base_kwargs: dict[str, Any] = {
+        "modelId": wire_model,
+        "system": [{"text": request.system_prompt}],
+        "messages": [{"role": "user", "content": [{"text": request.user_content}]}],
+        "inferenceConfig": {"maxTokens": request.max_tokens},
+    }
+    tool_config: dict[str, Any] = {
+        "tools": [
+            {
+                "toolSpec": {
+                    "name": request.tool_name,
+                    "description": request.tool_description,
+                    "inputSchema": {"json": request.json_schema},
+                }
+            }
+        ],
+        "toolChoice": {"tool": {"name": request.tool_name}},
+    }
+
+    def _invoke(kwargs: dict[str, Any]) -> dict[str, Any]:
+        for attempt in range(1, MAX_BEDROCK_THROTTLE_RETRIES + 1):
+            try:
+                return client.converse(**kwargs)
+            except Exception as exc:
+                if _is_bedrock_retryable_error(exc) and attempt < MAX_BEDROCK_THROTTLE_RETRIES:
+                    sleep_fn(BEDROCK_RETRY_DELAY_SECONDS * attempt)
+                    continue
+                raise
+        raise AssertionError("Unreachable")
+
+    try:
+        response = _invoke({**base_kwargs, "toolConfig": tool_config})
+    except Exception as exc:
+        if not _is_bedrock_tool_choice_unsupported(exc):
+            raise
+        json_prompt = (
+            f"{request.system_prompt}\n\n"
+            f"Respond ONLY with a valid JSON object for `{request.tool_name}` matching this JSON Schema:\n"
+            f"{json.dumps(request.json_schema)}"
+        )
+        fallback_kwargs = dict(base_kwargs)
+        fallback_kwargs["system"] = [{"text": json_prompt}]
+        response = _invoke(fallback_kwargs)
+
+    blocks = response.get("output", {}).get("message", {}).get("content", [])
+    text_parts: list[str] = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        tool_use = block.get("toolUse")
+        if isinstance(tool_use, dict):
+            tool_input = tool_use.get("input")
+            if isinstance(tool_input, dict):
+                return tool_input
+            if isinstance(tool_input, str):
+                return _extract_json_object(tool_input, model=wire_model)
+            raise ValueError(
+                f"Bedrock model {wire_model!r} returned non-object toolUse input for {request.tool_name!r}: "
+                f"{type(tool_input).__name__}"
+            )
+        text = block.get("text")
+        if isinstance(text, str) and text.strip():
+            text_parts.append(text)
+
+    if text_parts:
+        return _extract_json_object("\n".join(text_parts), model=wire_model)
+
+    raise ValueError(
+        f"Bedrock model {wire_model!r} did not return a toolUse block or JSON text for {request.tool_name!r}"
+    )
+
+
 def call_structured(
     request: StructuredRequest,
     *,
     client: Any = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Execute a structured-output LLM call across Gemini, Anthropic, or OpenAI/OpenRouter.
+    """Execute a structured-output LLM call across all configured providers.
 
     When `client` is provided, dispatches by client shape so existing test fakes
     work unchanged:
       - `.call_structured` -> direct adapter protocol
       - `.models`          -> Gemini (`google.genai.Client`)
       - `.messages`        -> Anthropic (`anthropic.Anthropic`)
-      - `.chat`            -> OpenAI / OpenRouter (`openai.OpenAI`)
+      - `.converse`        -> Amazon Bedrock (`boto3.client("bedrock-runtime")` or `_BedrockBearerClient`)
+      - `.chat`            -> OpenAI / OpenRouter / Local (`openai.OpenAI`)
     """
     if client is not None:
         if hasattr(client, "call_structured"):
@@ -582,6 +848,8 @@ def call_structured(
             return _call_gemini(request, client)
         if hasattr(client, "messages"):
             return _call_anthropic(request, client)
+        if hasattr(client, "converse"):
+            return _call_bedrock(request, client, sleep_fn=sleep_fn)
         if hasattr(client, "chat"):
             resolved_provider = infer_provider(request.model, request.provider)
             return _call_openai_compat(
@@ -592,7 +860,7 @@ def call_structured(
             )
         raise TypeError(
             "Injected client must expose one of .call_structured, .models (Gemini), "
-            ".messages (Anthropic), or .chat (OpenAI/OpenRouter)"
+            ".messages (Anthropic), .converse (Bedrock), or .chat (OpenAI/OpenRouter/Local)"
         )
 
     provider = infer_provider(request.model, request.provider)
@@ -601,6 +869,8 @@ def call_structured(
         return _call_gemini(request, real_client)
     if provider == "anthropic":
         return _call_anthropic(request, real_client)
+    if provider == "bedrock":
+        return _call_bedrock(request, real_client, sleep_fn=sleep_fn)
     return _call_openai_compat(
         request,
         real_client,
