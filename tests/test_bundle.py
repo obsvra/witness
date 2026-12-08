@@ -170,16 +170,17 @@ from tests.test_horizontal_build import (
 NAMED_POST_TRANSACTION_DFY = """\
 method PostTransaction(balanceCents: int, transactionCents: int) returns (accepted: bool, newBalance: int)
   ensures transactionCents >= 0 ==> accepted && newBalance == balanceCents + transactionCents
-  ensures transactionCents < 0 && balanceCents + transactionCents < -2500 ==> !accepted && newBalance == balanceCents
-  ensures transactionCents < 0 && balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> accepted && newBalance == balanceCents + transactionCents - 1000
+  ensures transactionCents < 0 && balanceCents + transactionCents < -1500 ==> !accepted && newBalance == balanceCents
+  ensures transactionCents < 0 && balanceCents + transactionCents >= -1500 && balanceCents + transactionCents < -1000 ==> accepted && newBalance == balanceCents + transactionCents - 1000
   ensures transactionCents < 0 && balanceCents + transactionCents >= -1000 ==> accepted && newBalance == balanceCents + transactionCents
+  ensures balanceCents >= -2500 ==> newBalance >= -2500
 {
   if transactionCents >= 0 {
     accepted := true;
     newBalance := balanceCents + transactionCents;
   } else {
     var candidate := balanceCents + transactionCents;
-    if candidate < -2500 {
+    if candidate < -1500 {
       accepted := false;
       newBalance := balanceCents;
     } else if candidate < -1000 {
@@ -695,6 +696,12 @@ public class ConsumerCheck {
       assert BigInteger.valueOf(-2001).equals(penTup.getClass().getMethod("dtor__1").invoke(penTup));
       assert Boolean.TRUE.equals(postPt.invoke(null, BigInteger.valueOf(1000), BigInteger.valueOf(-2001), penTup));
 
+      // Pre-fee candidate between -2500 and -1500 would push post-fee below -2500, so it must be rejected:
+      Object floorRejTup = ptMethod.invoke(null, BigInteger.valueOf(1000), BigInteger.valueOf(-3000));
+      assert Boolean.FALSE.equals(floorRejTup.getClass().getMethod("dtor__0").invoke(floorRejTup));
+      assert BigInteger.valueOf(1000).equals(floorRejTup.getClass().getMethod("dtor__1").invoke(floorRejTup));
+      assert Boolean.TRUE.equals(postPt.invoke(null, BigInteger.valueOf(1000), BigInteger.valueOf(-3000), floorRejTup));
+
       Object rejTup = ptMethod.invoke(null, BigInteger.valueOf(1000), BigInteger.valueOf(-4000));
       assert Boolean.FALSE.equals(rejTup.getClass().getMethod("dtor__0").invoke(rejTup));
       assert BigInteger.valueOf(1000).equals(rejTup.getClass().getMethod("dtor__1").invoke(rejTup));
@@ -731,7 +738,15 @@ public class ConsumerCheck {
       assert BigInteger.valueOf(-2001).equals(r1Tup.getClass().getMethod("dtor__2").invoke(r1Tup));
       assert Boolean.TRUE.equals(postCheckLedger.invoke(null, state0, BigInteger.valueOf(-2001), r1Tup));
 
-      // Row 2: deposit (2500) -> balance 499, txCount 2
+      // Row 2: pre-fee candidate -2000 (with $10 fee -> -3000 < -2500) must be rejected unchanged:
+      Object rFloorRejTup = postLedger.invoke(null, state0, BigInteger.valueOf(-3000));
+      Object stateFloorRej = rFloorRejTup.getClass().getMethod("dtor__0").invoke(rFloorRejTup);
+      assert Boolean.FALSE.equals(rFloorRejTup.getClass().getMethod("dtor__1").invoke(rFloorRejTup));
+      assert BigInteger.valueOf(1000).equals(rFloorRejTup.getClass().getMethod("dtor__2").invoke(rFloorRejTup));
+      assert state0.equals(stateFloorRej);
+      assert Boolean.TRUE.equals(postCheckLedger.invoke(null, state0, BigInteger.valueOf(-3000), rFloorRejTup));
+
+      // Row 3: deposit (2500) -> balance 499, txCount 2
       Object r2Tup = postLedger.invoke(null, state1, BigInteger.valueOf(2500));
       Object state2 = r2Tup.getClass().getMethod("dtor__0").invoke(r2Tup);
       assert Boolean.TRUE.equals(r2Tup.getClass().getMethod("dtor__1").invoke(r2Tup));
@@ -1001,6 +1016,13 @@ if (!(bool)ptType.GetMethod("postPostTransaction")!.Invoke(null, new object?[] {
 if ((bool)ptType.GetMethod("postPostTransaction")!.Invoke(null, new object?[] { new BigInteger(-500), new BigInteger(2000), true, new BigInteger(9999) })!)
   throw new Exception("postPostTransaction accepted corrupted result");
 
+object?[] ptFloorArgs = new object?[] { new BigInteger(1000), new BigInteger(-3000), null, null };
+ptType.GetMethod("PostTransaction")!.Invoke(null, ptFloorArgs);
+if ((bool)ptFloorArgs[2]! || (BigInteger)ptFloorArgs[3]! != new BigInteger(1000))
+  throw new Exception($"Expected fee-inclusive -2500 floor rejection, got {ptFloorArgs[2]}, {ptFloorArgs[3]}");
+if (!(bool)ptType.GetMethod("postPostTransaction")!.Invoke(null, new object?[] { new BigInteger(1000), new BigInteger(-3000), ptFloorArgs[2], ptFloorArgs[3] })!)
+  throw new Exception("postPostTransaction failed on floor rejection");
+
 Type plType = asm.GetType("Witness.Bundle.PostLedger.__default", throwOnError: true)!;
 if ((bool)plType.GetMethod("preInitLedger")!.Invoke(null, new object[] { new BigInteger(-1) })!)
   throw new Exception("preInitLedger should reject negative opening balance");
@@ -1009,6 +1031,13 @@ if (!(bool)plType.GetMethod("postInitLedger")!.Invoke(null, new object[] { new B
   throw new Exception("postInitLedger failed");
 if ((bool)plType.GetMethod("prePostLedger")!.Invoke(null, new object?[] { state0, new BigInteger(0) })!)
   throw new Exception("prePostLedger should reject 0 amount");
+
+object?[] plFloorArgs = new object?[] { state0, new BigInteger(-3000), null, null, null };
+plType.GetMethod("PostLedger")!.Invoke(null, plFloorArgs);
+if ((bool)plFloorArgs[3]! || (BigInteger)plFloorArgs[4]! != new BigInteger(1000))
+  throw new Exception("PostLedger should reject withdrawal pushing post-fee balance below -2500");
+if (!(bool)plType.GetMethod("postPostLedger")!.Invoke(null, new object?[] { state0, new BigInteger(-3000), plFloorArgs[2], plFloorArgs[3], plFloorArgs[4] })!)
+  throw new Exception("postPostLedger failed on floor rejection");
 
 object?[] plArgs1 = new object?[] { state0, new BigInteger(-2001), null, null, null };
 plType.GetMethod("PostLedger")!.Invoke(null, plArgs1);
