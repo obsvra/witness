@@ -35,6 +35,10 @@ from tests.test_horizontal_build import (
 )
 from witness.bundle import (
     BUNDLE_FORMAT_VERSION,
+    DSSE_PAYLOAD_TYPE,
+    IN_TOTO_STATEMENT_TYPE,
+    SIGSTORE_BUNDLE_MEDIA_TYPE,
+    WITNESS_PREDICATE_TYPE,
     build_jvm_bundle,
     generate_signing_keypair,
     scan_jar_bytecode,
@@ -182,13 +186,37 @@ class TestLiveJvmBundleEndToEnd(unittest.TestCase):
             self.assertTrue(ver.valid, msg=ver.errors)
             assert ver.manifest is not None
             self.assertEqual(ver.manifest["format_version"], BUNDLE_FORMAT_VERSION)
+            self.assertEqual(
+                ver.manifest["exports"],
+                ["SplitPayment", "TransitionOrder", "SwapPairSeq", "SafeDivide", "PostTransaction"],
+            )
+            self.assertEqual(ver.manifest["code_jar"]["dependencies"], [])
+            self.assertEqual(ver.manifest["code_jar"]["bundled_runtime"]["package"], "dafny")
+            self.assertGreater(ver.manifest["code_jar"]["bundled_runtime"]["class_count"], 50)
             self.assertEqual(ver.manifest["attestations"]["no_io"], True)
             self.assertEqual(ver.manifest["attestations"]["no_clock"], True)
             self.assertEqual(ver.manifest["attestations"]["no_threads"], True)
             self.assertEqual(ver.manifest["attestations"]["no_random"], True)
 
+            # Inspect Sigstore Bundle v0.3 structure & in-toto subjects.
+            import base64
+            sig_obj = json.loads(r1.sig_path.read_text())
+            self.assertEqual(sig_obj["mediaType"], SIGSTORE_BUNDLE_MEDIA_TYPE)
+            self.assertEqual(sig_obj["dsseEnvelope"]["payloadType"], DSSE_PAYLOAD_TYPE)
+            stmt = json.loads(base64.b64decode(sig_obj["dsseEnvelope"]["payload"]).decode("utf-8"))
+            self.assertEqual(stmt["_type"], IN_TOTO_STATEMENT_TYPE)
+            self.assertEqual(stmt["predicateType"], WITNESS_PREDICATE_TYPE)
+            subj_names = {s["name"]: s["digest"]["sha256"] for s in stmt["subject"]}
+            self.assertIn("code.jar", subj_names)
+            self.assertIn("witness-manifest.json", subj_names)
+            self.assertIn("triage.json", subj_names)
+
             by_name = {fn["name"]: fn for fn in ver.manifest["functions"]}
             sp = by_name["SplitPayment"]
+            self.assertEqual(sp["verdict"], "VERIFIED")
+            self.assertEqual(sp["spec_lock_status"], "locked")
+            self.assertIsNotNone(sp["locked_spec_hash"])
+            self.assertEqual(sp["spec_hash"], sp["locked_spec_hash"])
             self.assertEqual(sp["purity"], "pure")
             self.assertEqual(sp["numeric_semantics"], "BigInteger")
             self.assertEqual(sp["invocation"]["class"], "witness.bundle.split_payment.__default")
@@ -198,12 +226,16 @@ class TestLiveJvmBundleEndToEnd(unittest.TestCase):
             self.assertEqual(sp["parameters"][1]["range"], {"min": 1, "max": None})
 
             pt = by_name["PostTransaction"]
+            self.assertEqual(pt["verdict"], "VERIFIED")
+            self.assertEqual(pt["spec_lock_status"], "inline")
+            self.assertIsNone(pt["locked_spec_hash"])
             self.assertEqual(pt["return_shape"], "tuple")
             self.assertEqual(pt["java_return_type"], "dafny.Tuple2")
 
             # Live Pure-Java 17+ Consumer Test:
-            # Verify `code.jar.sig` using ONLY JDK stdlib Ed25519, load `code.jar` in an
-            # isolated URLClassLoader, and call both functions + boolean pre/post checkers.
+            # Verify Sigstore v0.3 `bundle.sigstore.json` (DSSEv1 PAE Ed25519 + in-toto subjects)
+            # using ONLY JDK stdlib, load `code.jar` in an isolated URLClassLoader, and call
+            # both functions + boolean pre/post contract checkers.
             consumer_dir = tmp_path / "consumer"
             consumer_dir.mkdir()
             consumer_src = consumer_dir / "ConsumerCheck.java"
@@ -239,15 +271,21 @@ public class ConsumerCheck {
 
     byte[] jarBytes = Files.readAllBytes(bundleDir.resolve("code.jar"));
     byte[] manifestBytes = Files.readAllBytes(bundleDir.resolve("witness-manifest.json"));
-    String sigJson = Files.readString(bundleDir.resolve("code.jar.sig"));
+    String bundleSigJson = Files.readString(bundleDir.resolve("bundle.sigstore.json"));
+
+    assert "application/vnd.dev.sigstore.bundle.v0.3+json".equals(jsonStr(bundleSigJson, "mediaType"));
+    String payloadType = jsonStr(bundleSigJson, "payloadType");
+    assert "application/vnd.in-toto+json".equals(payloadType);
+    byte[] statementBytes = Base64.getDecoder().decode(jsonStr(bundleSigJson, "payload"));
+    String statementJson = new String(statementBytes, StandardCharsets.UTF_8);
 
     MessageDigest md = MessageDigest.getInstance("SHA-256");
     String jarSha = HexFormat.of().formatHex(md.digest(jarBytes));
     md.reset();
     String manifestSha = HexFormat.of().formatHex(md.digest(manifestBytes));
 
-    assert jarSha.equals(jsonStr(sigJson, "code_jar_sha256"));
-    assert manifestSha.equals(jsonStr(sigJson, "manifest_sha256"));
+    assert statementJson.contains(jarSha) : "Statement missing code.jar sha256";
+    assert statementJson.contains(manifestSha) : "Statement missing witness-manifest.json sha256";
 
     String pem = Files.readString(pubPemPath)
         .replace("-----BEGIN PUBLIC KEY-----", "")
@@ -256,17 +294,18 @@ public class ConsumerCheck {
     byte[] spki = Base64.getDecoder().decode(pem);
     PublicKey pubKey = KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(spki));
 
-    byte[] payload = (
-        "witness-bundle-v1\\n" +
-        "code.jar:" + jarSha + "\\n" +
-        "witness-manifest.json:" + manifestSha + "\\n"
-    ).getBytes(StandardCharsets.UTF_8);
+    byte[] ptBytes = payloadType.getBytes(StandardCharsets.UTF_8);
+    byte[] prefix = ("DSSEv1 " + ptBytes.length + " " + payloadType + " " + statementBytes.length + " ")
+        .getBytes(StandardCharsets.UTF_8);
+    byte[] pae = new byte[prefix.length + statementBytes.length];
+    System.arraycopy(prefix, 0, pae, 0, prefix.length);
+    System.arraycopy(statementBytes, 0, pae, prefix.length, statementBytes.length);
 
     Signature verifier = Signature.getInstance("Ed25519");
     verifier.initVerify(pubKey);
-    verifier.update(payload);
-    assert verifier.verify(Base64.getDecoder().decode(jsonStr(sigJson, "signature_b64")))
-        : "Ed25519 signature check failed";
+    verifier.update(pae);
+    assert verifier.verify(Base64.getDecoder().decode(jsonStr(bundleSigJson, "sig")))
+        : "Ed25519 DSSE signature check failed";
 
     try (URLClassLoader loader = new URLClassLoader(
         new URL[]{bundleDir.resolve("code.jar").toUri().toURL()},
@@ -331,6 +370,17 @@ public class ConsumerCheck {
             generate_signing_keypair(priv_2, pub_2)
             wrong_key = verify_jvm_bundle(bundle_dir_1, public_key=pub_2)
             self.assertFalse(wrong_key.valid)
+
+            # `--require-locked-specs` must reject unlocked inputs:
+            locked_only = build_jvm_bundle(
+                [tup_dfy],
+                out_dir=tmp_path / "b_locked_req",
+                allow_unsigned=True,
+                require_locked_specs=True,
+            )
+            self.assertFalse(locked_only.success)
+            assert locked_only.error is not None
+            self.assertIn("locked spec required", locked_only.error.lower())
 
     def test_bundle_refuses_cheating_and_buggy_proofs(self) -> None:
         with tempfile.TemporaryDirectory(prefix="witness_bundle_sec_") as tmp:

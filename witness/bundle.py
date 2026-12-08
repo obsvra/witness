@@ -8,14 +8,17 @@ attestations, an Ed25519 signature, and optional Stage 0 triage handoff notes:
     code.jar               Proven Dafny-translated Java compiled for JDK 17+
                            (`--enforce-determinism`), isolated into
                            `witness.bundle.<snake>.*` with bundled `dafny/`
-                           runtime and optional boolean contract checkers
-                           (`pre_<method>`, `post_<method>`).
+                           runtime (`package dafny;` preserved verbatim) and
+                           boolean contract checkers (`pre<Method>`, `post<Method>`).
     witness-manifest.json  Format v1 schema describing toolchain versions,
-                           hashes, proof certificate ID, attestations, algebraic
+                           hashes, exports list, per-function verdicts, locked
+                           spec hashes, proof certificate ID, attestations,
                            datatypes, parameter/result types & ranges, numeric
                            semantics, and contract checker method names.
-    code.jar.sig           Ed25519 signature over canonical SHA-256 digests of
-                           `code.jar` and `witness-manifest.json`.
+    bundle.sigstore.json   Sigstore Bundle v0.3 JSON wrapping a DSSE Ed25519
+                           envelope over an in-toto Statement v1 covering
+                           `code.jar`, `witness-manifest.json`, and optional
+                           `triage.json` (verifiable via `cosign` or pure JDK 17+).
     triage.json (optional) Stage 0 unprovable / effectful requirements carried
                            through for downstream simulation or runtime checks.
 """
@@ -52,7 +55,11 @@ from witness.build import (
 from witness.sanity_gate import DEFAULT_DAFNY_PATH, check_anti_cheat
 
 BUNDLE_FORMAT_VERSION = "1"
-SIGNATURE_DOMAIN = "witness-bundle-v1"
+SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
+DSSE_PAYLOAD_TYPE = "application/vnd.in-toto+json"
+IN_TOTO_STATEMENT_TYPE = "https://in-toto.io/Statement/v1"
+WITNESS_PREDICATE_TYPE = "https://witness.obsvra.com/attestation/bundle/v1"
+SIGSTORE_BUNDLE_FILENAME = "bundle.sigstore.json"
 DEFAULT_JAVA_RELEASE = 17
 _FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 
@@ -511,12 +518,15 @@ def scan_jar_bytecode(jar_path: Path) -> dict[str, Any]:
     flags = {"io": True, "clock": True, "threads": True, "random": True}
     violations: list[str] = []
     scanned_classes = 0
+    runtime_classes = 0
 
     with zipfile.ZipFile(jar_path, "r") as zf:
         for info in sorted(zf.infolist(), key=lambda i: i.filename):
             if not info.filename.endswith(".class"):
                 continue
             scanned_classes += 1
+            if info.filename.startswith("dafny/"):
+                runtime_classes += 1
             is_proven_user_class = info.filename.startswith("witness/bundle/")
             classes, members = _parse_class_constant_pool(zf.read(info.filename))
 
@@ -543,21 +553,29 @@ def scan_jar_bytecode(jar_path: Path) -> dict[str, Any]:
         "no_random": flags["random"],
         "verified_by": "jvm_bytecode_constant_pool_scan+dafny_anti_cheat",
         "scanned_classes": scanned_classes,
+        "runtime_classes": runtime_classes,
         "violations": violations,
     }
 
 
 # ===========================================================================
-# Ed25519 keygen, signing, and verification (`code.jar.sig`)
+# Sigstore Bundle v0.3 + DSSE Ed25519 signing & verification (`bundle.sigstore.json`)
 # ===========================================================================
 
 
-def _canonical_signature_payload(code_jar_sha256: str, manifest_sha256: str) -> bytes:
+def _dsse_pae(payload_type: str, payload: bytes) -> bytes:
+    """Dead Simple Signing Envelope Pre-Authentication Encoding (DSSEv1)."""
+    pt_bytes = payload_type.encode("utf-8")
     return (
-        f"{SIGNATURE_DOMAIN}\n"
-        f"code.jar:{code_jar_sha256}\n"
-        f"witness-manifest.json:{manifest_sha256}\n"
-    ).encode("utf-8")
+        b"DSSEv1 "
+        + str(len(pt_bytes)).encode("ascii")
+        + b" "
+        + pt_bytes
+        + b" "
+        + str(len(payload)).encode("ascii")
+        + b" "
+        + payload
+    )
 
 
 def _extract_spki_der_from_pem(pub_pem: str) -> bytes:
@@ -609,13 +627,54 @@ def generate_signing_keypair(private_path: Path, public_path: Path) -> None:
     subprocess.run([openssl_bin, "pkey", "-in", str(private_path), "-pubout", "-out", str(public_path)], check=True, capture_output=True)
 
 
+def _build_in_toto_statement(
+    *,
+    code_jar_sha256: str,
+    manifest_sha256: str,
+    triage_sha256: str | None,
+    manifest_obj: dict[str, Any],
+) -> bytes:
+    subjects: list[dict[str, Any]] = [
+        {"name": "code.jar", "digest": {"sha256": code_jar_sha256}},
+        {"name": "witness-manifest.json", "digest": {"sha256": manifest_sha256}},
+    ]
+    if triage_sha256 is not None:
+        subjects.append({"name": "triage.json", "digest": {"sha256": triage_sha256}})
+
+    statement = {
+        "_type": IN_TOTO_STATEMENT_TYPE,
+        "subject": subjects,
+        "predicateType": WITNESS_PREDICATE_TYPE,
+        "predicate": {
+            "format_version": BUNDLE_FORMAT_VERSION,
+            "bundle_name": manifest_obj["bundle_name"],
+            "bundle_version": manifest_obj["bundle_version"],
+            "witness_version": manifest_obj["witness_version"],
+            "proof_certificate_id": manifest_obj["proof_certificate_id"],
+            "spec_hash": manifest_obj["spec_hash"],
+            "exports": manifest_obj["exports"],
+            "attestations": manifest_obj["attestations"],
+        },
+    }
+    return json.dumps(statement, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
 def _sign_bundle(
     signing_key_path: Path,
     *,
     code_jar_sha256: str,
     manifest_sha256: str,
+    triage_sha256: str | None,
+    manifest_obj: dict[str, Any],
 ) -> dict[str, Any]:
-    payload = _canonical_signature_payload(code_jar_sha256, manifest_sha256)
+    statement_bytes = _build_in_toto_statement(
+        code_jar_sha256=code_jar_sha256,
+        manifest_sha256=manifest_sha256,
+        triage_sha256=triage_sha256,
+        manifest_obj=manifest_obj,
+    )
+    pae_bytes = _dsse_pae(DSSE_PAYLOAD_TYPE, statement_bytes)
+
     try:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -624,7 +683,7 @@ def _sign_bundle(
         if not isinstance(key, Ed25519PrivateKey):
             raise TypeError(f"Signing key {signing_key_path} must be an Ed25519 private key")
 
-        sig_bytes = key.sign(payload)
+        sig_bytes = key.sign(pae_bytes)
         spki_der = key.public_key().public_bytes(
             encoding=serialization.Encoding.DER,
             format=serialization.PublicFormat.SubjectPublicKeyInfo,
@@ -635,9 +694,9 @@ def _sign_bundle(
             raise RuntimeError("Neither `cryptography` nor `openssl` is available to sign bundle.")
         with tempfile.TemporaryDirectory(prefix="witness_sign_") as tmp:
             tmp_path = Path(tmp)
-            payload_file = tmp_path / "payload.txt"
+            payload_file = tmp_path / "pae.bin"
             sig_file = tmp_path / "sig.bin"
-            payload_file.write_bytes(payload)
+            payload_file.write_bytes(pae_bytes)
             subprocess.run(
                 [openssl_bin, "pkeyutl", "-sign", "-inkey", str(signing_key_path), "-rawin", "-in", str(payload_file), "-out", str(sig_file)],
                 check=True,
@@ -651,14 +710,24 @@ def _sign_bundle(
             sig_bytes = sig_file.read_bytes()
             spki_der = pub_res.stdout
 
+    key_hint = base64.b64encode(hashlib.sha256(spki_der).digest()[:4]).decode("ascii")
     return {
-        "format_version": BUNDLE_FORMAT_VERSION,
-        "algorithm": "Ed25519",
-        "domain": SIGNATURE_DOMAIN,
-        "code_jar_sha256": code_jar_sha256,
-        "manifest_sha256": manifest_sha256,
-        "public_key_spki_b64": base64.b64encode(spki_der).decode("ascii"),
-        "signature_b64": base64.b64encode(sig_bytes).decode("ascii"),
+        "mediaType": SIGSTORE_BUNDLE_MEDIA_TYPE,
+        "verificationMaterial": {
+            "publicKey": {
+                "hint": key_hint,
+            },
+            "tlogEntries": [],
+        },
+        "dsseEnvelope": {
+            "payload": base64.b64encode(statement_bytes).decode("ascii"),
+            "payloadType": DSSE_PAYLOAD_TYPE,
+            "signatures": [
+                {
+                    "sig": base64.b64encode(sig_bytes).decode("ascii"),
+                }
+            ],
+        },
     }
 
 
@@ -666,21 +735,18 @@ def _verify_ed25519_signature(
     *,
     payload: bytes,
     sig_bytes: bytes,
-    embedded_spki_der: bytes,
-    pinned_public_key_path: Path | None,
-) -> tuple[list[str], list[str]]:
+    public_key_path: Path,
+    expected_hint: str | None = None,
+) -> list[str]:
     errors: list[str] = []
-    warnings: list[str] = []
-
-    if pinned_public_key_path is not None:
-        pinned_spki_der = _extract_spki_der_from_pem(pinned_public_key_path.read_text())
-        if pinned_spki_der != embedded_spki_der:
-            errors.append("Bundle signing key does not match trusted --public-key")
-            return errors, warnings
-        verify_spki = pinned_spki_der
-    else:
-        warnings.append("Verified against embedded public key in code.jar.sig (no pinned --public-key supplied).")
-        verify_spki = embedded_spki_der
+    verify_spki = _extract_spki_der_from_pem(public_key_path.read_text())
+    if expected_hint:
+        actual_hint = base64.b64encode(hashlib.sha256(verify_spki).digest()[:4]).decode("ascii")
+        if actual_hint != expected_hint:
+            errors.append(
+                f"Trusted public key hint ({actual_hint}) does not match Sigstore bundle hint ({expected_hint})"
+            )
+            return errors
 
     try:
         from cryptography.exceptions import InvalidSignature
@@ -697,19 +763,19 @@ def _verify_ed25519_signature(
             if not isinstance(pub, Ed25519PublicKey):
                 raise TypeError("Public key is not Ed25519")
             pub.verify(sig_bytes, payload)
-            return errors, warnings
+            return errors
         except InvalidSignature:
-            return ["Ed25519 signature verification failed"], warnings
+            return ["Ed25519 DSSE signature verification failed"]
         except Exception as exc:
-            return [f"Signature verification error: {exc}"], warnings
+            return [f"Signature verification error: {exc}"]
 
     openssl_bin = shutil.which("openssl")
     if not openssl_bin:
-        return ["Neither `cryptography` nor `openssl` is available to verify signature."], warnings
+        return ["Neither `cryptography` nor `openssl` is available to verify signature."]
     with tempfile.TemporaryDirectory(prefix="witness_ver_") as tmp:
         tmp_path = Path(tmp)
         pub_pem = tmp_path / "pub.pem"
-        payload_file = tmp_path / "payload.txt"
+        payload_file = tmp_path / "pae.bin"
         sig_file = tmp_path / "sig.bin"
         pub_pem.write_text(_spki_der_to_pem(verify_spki))
         payload_file.write_bytes(payload)
@@ -720,8 +786,8 @@ def _verify_ed25519_signature(
             text=True,
         )
         if proc.returncode != 0:
-            errors.append("Ed25519 signature verification failed")
-    return errors, warnings
+            errors.append("Ed25519 DSSE signature verification failed")
+    return errors
 
 
 # ===========================================================================
@@ -831,6 +897,7 @@ def build_jvm_bundle(
     signing_key: str | Path | None = None,
     allow_unsigned: bool = False,
     triage_path: str | Path | None = None,
+    require_locked_specs: bool = False,
     dafny_bin: str | Path | None = None,
     toolchain_lock: Path = DEFAULT_TOOLCHAIN_LOCK,
 ) -> BundleResult:
@@ -930,7 +997,18 @@ def build_jvm_bundle(
             )
             locked_cand = dfy_path.parent.parent / "specs" / f"{sig.method_name}.locked.json"
             if locked_cand.exists():
-                spec_hash = _sha256_file(locked_cand)
+                locked_spec_hash: str | None = _sha256_file(locked_cand)
+                spec_hash = locked_spec_hash
+                spec_lock_status = "locked"
+            else:
+                if require_locked_specs:
+                    return BundleResult(
+                        success=False,
+                        bundle_dir=resolved_out,
+                        error=f"Locked spec required (--require-locked-specs) for {sig.method_name}, missing: {locked_cand}",
+                    )
+                locked_spec_hash = None
+                spec_lock_status = "inline"
 
             impl_hash = _sha256_file(dfy_path)
             spec_hashes.append(f"{sig.method_name}:{spec_hash}")
@@ -1060,6 +1138,7 @@ def build_jvm_bundle(
                 {
                     "name": sig.method_name,
                     "source_file": dfy_path.name,
+                    "verdict": "VERIFIED",
                     "purity": "pure",
                     "invocation": {
                         "kind": "static",
@@ -1072,6 +1151,8 @@ def build_jvm_bundle(
                     "return_shape": return_shape,
                     "java_return_type": java_ret,
                     "contracts": contract_meta,
+                    "spec_lock_status": spec_lock_status,
+                    "locked_spec_hash": locked_spec_hash,
                     "spec_hash": spec_hash,
                     "impl_hash": impl_hash,
                 }
@@ -1112,11 +1193,15 @@ def build_jvm_bundle(
             f"{bundle_spec_hash}:{bundle_impl_hash}:{toolchain_info['toolchain_hash']}:{code_jar_sha256}".encode("utf-8")
         )
 
+        runtime_classes = int(attestations.pop("runtime_classes", 0))
         out_triage_path: Path | None = None
+        triage_sha256: str | None = None
         if triage_src is not None:
             out_triage_path = resolved_out / "triage.json"
             shutil.copy2(triage_src, out_triage_path)
+            triage_sha256 = _sha256_file(out_triage_path)
 
+        exports = [fn["name"] for fn in fn_entries]
         manifest_obj = {
             "format_version": BUNDLE_FORMAT_VERSION,
             "bundle_name": bundle_name,
@@ -1127,7 +1212,13 @@ def build_jvm_bundle(
                 "filename": "code.jar",
                 "sha256": code_jar_sha256,
                 "size_bytes": code_jar_path.stat().st_size,
+                "dependencies": [],
+                "bundled_runtime": {
+                    "package": "dafny",
+                    "class_count": runtime_classes,
+                },
             },
+            "exports": exports,
             "spec_hash": bundle_spec_hash,
             "proof_certificate_id": proof_cert_id,
             "triage_file": "triage.json" if out_triage_path is not None else None,
@@ -1146,8 +1237,10 @@ def build_jvm_bundle(
                 key_path,
                 code_jar_sha256=code_jar_sha256,
                 manifest_sha256=manifest_sha256,
+                triage_sha256=triage_sha256,
+                manifest_obj=manifest_obj,
             )
-            sig_path = resolved_out / "code.jar.sig"
+            sig_path = resolved_out / SIGSTORE_BUNDLE_FILENAME
             sig_path.write_text(json.dumps(sig_obj, indent=2) + "\n")
 
         return BundleResult(
@@ -1160,7 +1253,7 @@ def build_jvm_bundle(
             code_jar_sha256=code_jar_sha256,
             manifest_sha256=manifest_sha256,
             proof_certificate_id=proof_cert_id,
-            functions=[fn["name"] for fn in fn_entries],
+            functions=exports,
         )
 
 
@@ -1170,14 +1263,14 @@ def verify_jvm_bundle(
     public_key: str | Path | None = None,
     allow_unsigned: bool = False,
 ) -> BundleVerifyResult:
-    """Verify a Witness JVM bundle's manifest, hashes, bytecode attestations, and signature."""
+    """Verify a Witness JVM bundle's manifest, hashes, bytecode attestations, and Sigstore signature."""
     root = Path(bundle_dir)
     errors: list[str] = []
     warnings: list[str] = []
 
     jar_path = root / "code.jar"
     manifest_path = root / "witness-manifest.json"
-    sig_path = root / "code.jar.sig"
+    sig_path = root / SIGSTORE_BUNDLE_FILENAME
 
     if not jar_path.exists():
         errors.append(f"Missing required artifact: {jar_path}")
@@ -1204,44 +1297,86 @@ def verify_jvm_bundle(
         errors.append(f"code.jar SHA-256 mismatch: manifest={expected_jar_sha}, actual={actual_jar_sha}")
 
     attestations = scan_jar_bytecode(jar_path)
+    attestations.pop("runtime_classes", None)
     if attestations["violations"]:
         errors.extend(attestations["violations"])
 
     if not sig_path.exists():
         if not allow_unsigned:
-            errors.append(f"Missing required signature: {sig_path} (pass allow_unsigned=True for unsigned dev bundles)")
+            errors.append(f"Missing required Sigstore bundle: {sig_path} (pass allow_unsigned=True for unsigned dev bundles)")
         else:
-            warnings.append("Bundle is unsigned (code.jar.sig not present).")
+            warnings.append(f"Bundle is unsigned ({SIGSTORE_BUNDLE_FILENAME} not present).")
     else:
         try:
             sig_obj = json.loads(sig_path.read_text())
         except json.JSONDecodeError as exc:
-            errors.append(f"Invalid code.jar.sig JSON: {exc}")
+            errors.append(f"Invalid {SIGSTORE_BUNDLE_FILENAME} JSON: {exc}")
             sig_obj = None
 
         if isinstance(sig_obj, dict):
-            if sig_obj.get("algorithm") != "Ed25519" or sig_obj.get("domain") != SIGNATURE_DOMAIN:
-                errors.append(f"Unexpected signature metadata: {sig_obj.get('algorithm')}/{sig_obj.get('domain')}")
-            if sig_obj.get("code_jar_sha256") != actual_jar_sha:
-                errors.append("code.jar.sig code_jar_sha256 does not match code.jar")
-            if sig_obj.get("manifest_sha256") != manifest_sha256:
-                errors.append("code.jar.sig manifest_sha256 does not match witness-manifest.json")
+            if sig_obj.get("mediaType") != SIGSTORE_BUNDLE_MEDIA_TYPE:
+                errors.append(
+                    f"Unsupported Sigstore mediaType {sig_obj.get('mediaType')!r} (expected {SIGSTORE_BUNDLE_MEDIA_TYPE!r})"
+                )
+            dsse = sig_obj.get("dsseEnvelope")
+            if not isinstance(dsse, dict):
+                errors.append("Missing dsseEnvelope in Sigstore bundle")
+            else:
+                if dsse.get("payloadType") != DSSE_PAYLOAD_TYPE:
+                    errors.append(f"Unexpected DSSE payloadType {dsse.get('payloadType')!r}")
+                sigs = dsse.get("signatures") or []
+                if not sigs or not sigs[0].get("sig"):
+                    errors.append("Missing DSSE signature in Sigstore bundle")
+                if not errors:
+                    try:
+                        statement_bytes = base64.b64decode(dsse["payload"])
+                        statement = json.loads(statement_bytes.decode("utf-8"))
+                    except Exception as exc:
+                        errors.append(f"Invalid in-toto DSSE payload: {exc}")
+                        statement = None
 
-            if not errors:
-                try:
-                    embedded_der = base64.b64decode(sig_obj["public_key_spki_b64"])
-                    sig_bytes = base64.b64decode(sig_obj["signature_b64"])
-                    payload = _canonical_signature_payload(actual_jar_sha, manifest_sha256)
-                    sig_errs, sig_warns = _verify_ed25519_signature(
-                        payload=payload,
-                        sig_bytes=sig_bytes,
-                        embedded_spki_der=embedded_der,
-                        pinned_public_key_path=Path(public_key) if public_key is not None else None,
-                    )
-                    errors.extend(sig_errs)
-                    warnings.extend(sig_warns)
-                except Exception as exc:
-                    errors.append(f"Signature verification error: {exc}")
+                    if isinstance(statement, dict):
+                        if statement.get("_type") != IN_TOTO_STATEMENT_TYPE or statement.get("predicateType") != WITNESS_PREDICATE_TYPE:
+                            errors.append("Unexpected in-toto Statement type or predicateType")
+
+                        subj_digests = {
+                            s.get("name"): s.get("digest", {}).get("sha256")
+                            for s in statement.get("subject", [])
+                            if isinstance(s, dict)
+                        }
+                        if subj_digests.get("code.jar") != actual_jar_sha:
+                            errors.append("in-toto subject digest mismatch for code.jar")
+                        if subj_digests.get("witness-manifest.json") != manifest_sha256:
+                            errors.append("in-toto subject digest mismatch for witness-manifest.json")
+                        triage_rel = manifest.get("triage_file")
+                        if triage_rel:
+                            triage_p = root / str(triage_rel)
+                            if not triage_p.exists():
+                                errors.append(f"Missing triage file declared in manifest: {triage_p}")
+                            elif subj_digests.get(str(triage_rel)) != _sha256_file(triage_p):
+                                errors.append(f"in-toto subject digest mismatch for {triage_rel}")
+
+                    if not errors:
+                        if public_key is None:
+                            if not allow_unsigned:
+                                errors.append(
+                                    f"Pinned --public-key <pub.pem> is required to verify {SIGSTORE_BUNDLE_FILENAME} "
+                                    "(pass allow_unsigned=True to inspect digest match without signature check)."
+                                )
+                            else:
+                                warnings.append("Skipped Ed25519 signature check because no --public-key was supplied.")
+                        else:
+                            hint = sig_obj.get("verificationMaterial", {}).get("publicKey", {}).get("hint")
+                            sig_bytes = base64.b64decode(sigs[0]["sig"])
+                            pae_bytes = _dsse_pae(DSSE_PAYLOAD_TYPE, statement_bytes)
+                            errors.extend(
+                                _verify_ed25519_signature(
+                                    payload=pae_bytes,
+                                    sig_bytes=sig_bytes,
+                                    public_key_path=Path(public_key),
+                                    expected_hint=hint,
+                                )
+                            )
 
     return BundleVerifyResult(
         valid=not errors,

@@ -28,8 +28,33 @@ jobs:
       - name: Install pinned Dafny + Z3 toolchain
         run: ./scripts/install-toolchain.sh
 
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
       - name: Run unit & integration tests
         run: python3 -m unittest discover -s tests -v
+
+      - name: Verify signed JVM bundle with cosign
+        run: |
+          mkdir -p /tmp/ci-bundle-keys /tmp/ci-bundle
+          witness keygen --out-private /tmp/ci-bundle-keys/ci.pem --out-public /tmp/ci-bundle-keys/ci.pub.pem
+          witness bundle src/split_payment.dfy src/apply_fee_cap.dfy src/post_transaction.dfy \
+            --out /tmp/ci-bundle \
+            --name witness-ci-sample \
+            --signing-key /tmp/ci-bundle-keys/ci.pem
+          witness bundle-verify /tmp/ci-bundle --public-key /tmp/ci-bundle-keys/ci.pub.pem
+          cosign verify-blob-attestation /tmp/ci-bundle/code.jar \
+            --bundle /tmp/ci-bundle/bundle.sigstore.json \
+            --key /tmp/ci-bundle-keys/ci.pub.pem \
+            --new-bundle-format \
+            --insecure-ignore-tlog \
+            --type https://witness.obsvra.com/attestation/bundle/v1
+          cosign verify-blob-attestation /tmp/ci-bundle/witness-manifest.json \
+            --bundle /tmp/ci-bundle/bundle.sigstore.json \
+            --key /tmp/ci-bundle-keys/ci.pub.pem \
+            --new-bundle-format \
+            --insecure-ignore-tlog \
+            --type https://witness.obsvra.com/attestation/bundle/v1
 
       - name: Run incremental verification gate
         run: |

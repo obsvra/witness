@@ -203,6 +203,7 @@ def bundle_command(
     signing_key: Path | None = None,
     allow_unsigned: bool = False,
     triage_path: Path | None = None,
+    require_locked_specs: bool = False,
 ) -> int:
     inputs = list(dfy_paths)
     if manifest_path is not None or not inputs:
@@ -223,6 +224,7 @@ def bundle_command(
         signing_key=signing_key,
         allow_unsigned=allow_unsigned,
         triage_path=triage_path,
+        require_locked_specs=require_locked_specs,
     )
     if not res.success:
         print(f"BUNDLE FAILED: {res.error}")
@@ -232,7 +234,7 @@ def bundle_command(
     print(f"  code.jar:              {res.code_jar_path} (sha256:{res.code_jar_sha256})")
     print(f"  witness-manifest.json: {res.manifest_path} (sha256:{res.manifest_sha256})")
     if res.sig_path is not None:
-        print(f"  code.jar.sig:          {res.sig_path}")
+        print(f"  bundle.sigstore.json:  {res.sig_path}")
     if res.triage_path is not None:
         print(f"  triage.json:           {res.triage_path}")
     print(f"  proof_certificate_id:  {res.proof_certificate_id}")
@@ -552,7 +554,7 @@ def main(argv: list[str] | None = None) -> int:
 
     bundle_parser = subparsers.add_parser(
         "bundle",
-        help="Package unmodified Dafny-compiled JVM bytecode, manifest, attestations, and Ed25519 signature",
+        help="Package unmodified Dafny-compiled JVM bytecode, manifest, attestations, and Sigstore v0.3 signature",
     )
     bundle_parser.add_argument("dfy_paths", nargs="*", type=Path)
     bundle_parser.add_argument("--manifest", dest="manifest_path", type=Path, default=None, help="Read .dfy targets from witness.toml")
@@ -560,8 +562,9 @@ def main(argv: list[str] | None = None) -> int:
     bundle_parser.add_argument("--name", dest="bundle_name", default="witness-bundle")
     bundle_parser.add_argument("--version", dest="bundle_version", default="0.1.0")
     bundle_parser.add_argument("--signing-key", dest="signing_key", type=Path, default=None, help="PKCS#8 Ed25519 private key PEM")
-    bundle_parser.add_argument("--allow-unsigned", action="store_true", help="Emit bundle without code.jar.sig (local dev only)")
+    bundle_parser.add_argument("--allow-unsigned", action="store_true", help="Emit bundle without bundle.sigstore.json (local dev only)")
     bundle_parser.add_argument("--triage", dest="triage_path", type=Path, default=None, help="Optional Stage 0 triage.json to include")
+    bundle_parser.add_argument("--require-locked-specs", action="store_true", help="Fail if any input lacks specs/<Method>.locked.json")
 
     bundle_verify_parser = subparsers.add_parser(
         "bundle-verify", help="Verify a Witness JVM bundle's hashes, bytecode purity scan, and Ed25519 signature"
@@ -601,6 +604,7 @@ def main(argv: list[str] | None = None) -> int:
             signing_key=args.signing_key,
             allow_unsigned=args.allow_unsigned,
             triage_path=args.triage_path,
+            require_locked_specs=args.require_locked_specs,
         )
     if args.command == "bundle-verify":
         return bundle_verify_command(
