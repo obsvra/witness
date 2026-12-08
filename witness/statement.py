@@ -348,6 +348,24 @@ def _format_inputs(inputs: Any) -> str:
     return str(inputs)
 
 
+def _resolve_problem_statement(ctx: dict[str, Any]) -> tuple[str | None, str]:
+    triage = ctx.get("triage")
+    if isinstance(triage, dict):
+        orig = str(triage.get("original_requirement") or "").strip()
+        if orig:
+            return orig, "triage.json"
+    reqs = [
+        f"{fn.get('name', 'Function')}: {str(fn['requirement']).strip()}"
+        if len(ctx.get("functions") or []) > 1
+        else str(fn["requirement"]).strip()
+        for fn in ctx.get("functions", [])
+        if isinstance(fn, dict) and isinstance(fn.get("requirement"), str) and fn["requirement"].strip()
+    ]
+    if reqs:
+        return " ".join(reqs), "locked spec"
+    return None, ""
+
+
 def _stamp_spec(status: str) -> tuple[str, str, str]:
     if status == "SIGNATURE_VERIFIED":
         return "VERIFIED · SIGNATURE CONFIRMED", "stamp-verified", "Artifact digests, formal purity, and cryptographic DSSE signature verified against pinned public key."
@@ -362,6 +380,7 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
     stamp_title, _, stamp_desc = _stamp_spec(ctx["verification_status"])
     tc = ctx.get("toolchain") or {}
     km = ctx.get("key_meta") or {}
+    problem_text, problem_src = _resolve_problem_statement(ctx)
     lines: list[str] = [
         f"# Witness Verification Statement — {ctx['title']} ({ctx['version']})",
         "",
@@ -378,9 +397,20 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
         "",
         "---",
         "",
-        "## 1. Proven Core (`verifiable_core`)",
+        "## 0. Problem Statement",
         "",
     ]
+    if problem_text:
+        lines.append(f"> {problem_text}")
+        if problem_src:
+            lines.append(f"> — _Source: `{problem_src}`_")
+    else:
+        lines.append("_No original problem statement recorded in this artifact._")
+    lines.extend([
+        "",
+        "## 1. Proven Core (`verifiable_core`)",
+        "",
+    ])
 
     for fn in ctx.get("functions", []):
         inv = fn.get("invocation") or {}
@@ -441,11 +471,10 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
     lines.append("")
     triage = ctx.get("triage")
     if isinstance(triage, dict):
-        if triage.get("original_requirement"):
-            lines.append(f"> **Original Scope:** {triage['original_requirement']}")
-            lines.append("")
         unprov = triage.get("unprovable_requirements") or []
         if unprov:
+            lines.append("_The following effectful components from the Section 0 problem statement are explicitly excluded from the formal proof and delegated to the host shell:_")
+            lines.append("")
             lines.append("| Component | Responsibility | Boundary Contract | Exclusion Rationale |")
             lines.append("|---|---|---|---|")
             for u in unprov:
@@ -591,14 +620,20 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
     else:
         conf_html = "".join(conf_blocks)
 
+    problem_text, problem_src = _resolve_problem_statement(ctx)
+    if problem_text:
+        problem_html = (
+            '<div class="problem-box">'
+            f'<p class="problem-text">{esc(problem_text)}</p>'
+            + (f'<div class="mono small muted" style="margin-top:4px;">Source: {esc(problem_src)}</div>' if problem_src else "")
+            + "</div>"
+        )
+    else:
+        problem_html = '<p class="empty-note">No original problem statement was recorded in this artifact.</p>'
+
     triage = ctx.get("triage")
     if isinstance(triage, dict):
         unprov = triage.get("unprovable_requirements") or []
-        orig_html = (
-            f'<p class="triage-scope"><strong>Original System Scope:</strong> {esc(str(triage["original_requirement"]))}</p>'
-            if triage.get("original_requirement")
-            else ""
-        )
         if unprov:
             triage_rows = "".join(
                 f"""
@@ -611,13 +646,13 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
                 for u in unprov
             )
             shell_html = (
-                f"{orig_html}"
+                '<p class="triage-scope muted">The following effectful components from the Section 0 problem statement are explicitly excluded from the formal proof and delegated to the host shell:</p>'
                 '<table class="ledger-table">'
                 "<thead><tr><th>Excluded Component</th><th>Boundary Contract (Host Shell)</th><th>Why Unprovable in Pure Core</th></tr></thead>"
                 f"<tbody>{triage_rows}</tbody></table>"
             )
         else:
-            shell_html = f'{orig_html}<p class="empty-note">No unprovable effectful components declared in triage.json.</p>'
+            shell_html = '<p class="empty-note">No unprovable effectful components declared for the Section 0 problem statement.</p>'
     else:
         shell_html = '<p class="empty-note">No <code>triage.json</code> handoff file was bundled; this statement attests only to the verified core entries above.</p>'
 
@@ -904,9 +939,19 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
       border-left: 2px solid var(--verified);
       padding-left: 6px;
     }}
+    .problem-box {{
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--border-strong);
+      background: var(--surface);
+      padding: 10px 14px;
+    }}
+    .problem-text {{
+      margin: 0;
+      font-size: 13.5px;
+    }}
     .triage-scope {{
       margin: 0 0 8px;
-      font-size: 13px;
+      font-size: 12.5px;
     }}
     .purity-bar {{
       display: flex;
@@ -990,6 +1035,11 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
         <div class="val">{esc(ctx["generated_at"])}</div>
       </div>
     </div>
+
+    <section>
+      <h2>0. Problem Statement</h2>
+      {problem_html}
+    </section>
 
     <section>
       <h2>1. Proven Core (Mathematically Verified Contracts)</h2>
