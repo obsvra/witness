@@ -301,7 +301,14 @@ def _render_go_wrapper(
     dt_block = _render_go_datatypes(sig.datatypes)
 
     tup = _parse_tuple_types(sig.return_type) if sig.return_type else None
-    if tup is not None:
+    if tup is not None and sig.is_multi_return:
+        raw_vars = ", ".join(f"raw{i}" for i in range(len(tup)))
+        ret_exprs = [_go_from_dafny_expr(f"raw{i}", el, dt_map) for i, el in enumerate(tup)]
+        body = (
+            f"\t{raw_vars} := compiled.Companion_Default___.{sig.method_name}({call_args})\n"
+            f"\treturn {', '.join(ret_exprs)}"
+        )
+    elif tup is not None:
         ret_exprs = []
         for i, el in enumerate(tup):
             assert_t = _go_dafny_assert_type(el, dt_names)
@@ -619,7 +626,16 @@ def _render_cs_wrapper(
     call_args = ", ".join(_cs_to_dafny_expr(name, dtype, dt_map) for name, dtype in sig.params)
     type_block, helper_block = _render_cs_datatypes(sig.datatypes)
 
-    if sig.return_type:
+    tup = _parse_tuple_types(sig.return_type) if sig.return_type else None
+    if tup is not None and sig.is_multi_return:
+        out_args = [f"out var raw{i}" for i in range(len(tup))]
+        all_args = ", ".join(([call_args] if call_args else []) + out_args)
+        ret_exprs = [_cs_from_dafny_expr(f"raw{i}", el, dt_map) for i, el in enumerate(tup)]
+        body = (
+            f"      _module.__default.{sig.method_name}({all_args});\n"
+            f"      return ({', '.join(ret_exprs)});"
+        )
+    elif sig.return_type:
         body = (
             f"      var raw = _module.__default.{sig.method_name}({call_args});\n"
             f"      return {_cs_from_dafny_expr('raw', sig.return_type, dt_map)};"
@@ -1368,8 +1384,12 @@ def _render_java_wrapper(
     tuple_record_name = f"{class_name}Result" if ret_tup is not None else None
     tuple_record_block = ""
     if ret_tup is not None and tuple_record_name is not None:
+        if len(sig.return_fields) == len(ret_tup):
+            field_names = [_java_ident(_camel_case(fn)) for fn, _ in sig.return_fields]
+        else:
+            field_names = [f"item{i}" for i in range(len(ret_tup))]
         t_fields = ", ".join(
-            f"{_dafny_type_to_java(el, dt_names)} item{i}" for i, el in enumerate(ret_tup)
+            f"{_dafny_type_to_java(el, dt_names)} {fname}" for el, fname in zip(ret_tup, field_names)
         )
         tuple_record_block = f"  public record {tuple_record_name}({t_fields}) {{}}\n\n"
 

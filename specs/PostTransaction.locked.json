@@ -1,10 +1,10 @@
 {
   "method_name": "PostTransaction",
-  "requirement": "When a transaction is posted to an account with a positive balance, allow it to create a negative balance of up to $25. If the negative balance is -$10 or greater, assess no penalty, otherwise assess a penalty of $10.",
+  "requirement": "Post a transaction in cents against any integer account balance (including overdrawn accounts): non-negative deposits (transactionCents >= 0) are always accepted without penalty, adding transactionCents to balanceCents; withdrawals (transactionCents < 0) are rejected unchanged if balanceCents + transactionCents < -2500, accepted with a $10 (1000 cent) penalty if -2500 <= balanceCents + transactionCents < -1000, and accepted without penalty if balanceCents + transactionCents >= -1000.",
   "backend": "dafny",
-  "spec_text": "method PostTransaction(balanceCents: int, transactionCents: int) returns (result: (bool, int))\n  requires balanceCents > 0\n  ensures balanceCents + transactionCents < -2500 ==> result == (false, balanceCents)\n  ensures balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> result == (true, balanceCents + transactionCents - 1000)\n  ensures balanceCents + transactionCents >= -1000 ==> result == (true, balanceCents + transactionCents)\n{\n  // implementation goes here -- stage [6], not this stage\n}",
-  "content_hash": "dd574d85707019a034ae8b523c8daa5f2efe069154c07b6f1012aae994756fd0",
-  "confirmed_at": "2026-11-30T02:21:01.076130+00:00",
+  "spec_text": "method PostTransaction(balanceCents: int, transactionCents: int) returns (accepted: bool, newBalance: int)\n  ensures transactionCents >= 0 ==> accepted && newBalance == balanceCents + transactionCents\n  ensures transactionCents < 0 && balanceCents + transactionCents < -2500 ==> !accepted && newBalance == balanceCents\n  ensures transactionCents < 0 && balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> accepted && newBalance == balanceCents + transactionCents - 1000\n  ensures transactionCents < 0 && balanceCents + transactionCents >= -1000 ==> accepted && newBalance == balanceCents + transactionCents\n{\n  // implementation goes here -- stage [6], not this stage\n}",
+  "content_hash": "6496ea5bf3bda4c121f20a1a49f99608f95b583389edf5ea985be139ec0365ed",
+  "confirmed_at": "2026-12-08T02:47:00+00:00",
   "finding_count": 3,
   "depends_on": [],
   "draft_spec": {
@@ -21,13 +21,12 @@
     ],
     "return_name": "result",
     "return_type": "(bool, int)",
-    "requires": [
-      "balanceCents > 0"
-    ],
+    "requires": [],
     "ensures": [
-      "balanceCents + transactionCents < -2500 ==> result == (false, balanceCents)",
-      "balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> result == (true, balanceCents + transactionCents - 1000)",
-      "balanceCents + transactionCents >= -1000 ==> result == (true, balanceCents + transactionCents)"
+      "transactionCents >= 0 ==> result.0 && result.1 == balanceCents + transactionCents",
+      "transactionCents < 0 && balanceCents + transactionCents < -2500 ==> !result.0 && result.1 == balanceCents",
+      "transactionCents < 0 && balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> result.0 && result.1 == balanceCents + transactionCents - 1000",
+      "transactionCents < 0 && balanceCents + transactionCents >= -1000 ==> result.0 && result.1 == balanceCents + transactionCents"
     ],
     "helper_functions": [],
     "datatypes": []

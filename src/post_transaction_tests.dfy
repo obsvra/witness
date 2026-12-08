@@ -1,36 +1,54 @@
 module PostTransactionModule {
-  method {:testEntry} PostTransaction(balanceCents: int, transactionCents: int) returns (result: (bool, int))
-    requires balanceCents > 0
-    ensures balanceCents + transactionCents < -2500 ==> result == (false, balanceCents)
-    ensures balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> result == (true, balanceCents + transactionCents - 1000)
-    ensures balanceCents + transactionCents >= -1000 ==> result == (true, balanceCents + transactionCents)
+  method {:testEntry} PostTransaction(balanceCents: int, transactionCents: int) returns (accepted: bool, newBalance: int)
+    ensures transactionCents >= 0 ==> accepted && newBalance == balanceCents + transactionCents
+    ensures transactionCents < 0 && balanceCents + transactionCents < -2500 ==> !accepted && newBalance == balanceCents
+    ensures transactionCents < 0 && balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> accepted && newBalance == balanceCents + transactionCents - 1000
+    ensures transactionCents < 0 && balanceCents + transactionCents >= -1000 ==> accepted && newBalance == balanceCents + transactionCents
   {
-  var newBalance := balanceCents + transactionCents; if newBalance < -2500 { result := (false, balanceCents); } else if newBalance < -1000 { result := (true, newBalance - 1000); } else { result := (true, newBalance); }
+    if transactionCents >= 0 {
+      accepted := true;
+      newBalance := balanceCents + transactionCents;
+    } else {
+      var candidate := balanceCents + transactionCents;
+      if candidate < -2500 {
+        accepted := false;
+        newBalance := balanceCents;
+      } else if candidate < -1000 {
+        accepted := true;
+        newBalance := candidate - 1000;
+      } else {
+        accepted := true;
+        newBalance := candidate;
+      }
+    }
   }
 }
 
 module PostTransactionModuleUnitTests {
-import PostTransactionModule
-method {:test} Test0() {
-expect 1 > 0, "If this check fails at runtime, the test does not meet the preconditions";
-var r0 := PostTransactionModule.PostTransaction(1, -963);
-expect 1 + -963 < -2500 ==> r0 == (false, 1);
-expect 1 + -963 >= -2500 && 1 + -963 < -1000 ==> r0 == (true, 1 + -963 - 1000);
-expect 1 + -963 >= -1000 ==> r0 == (true, 1 + -963);
-}
-method {:test} Test1() {
-expect 1 > 0, "If this check fails at runtime, the test does not meet the preconditions";
-var r0 := PostTransactionModule.PostTransaction(1, -1002);
-expect 1 + -1002 < -2500 ==> r0 == (false, 1);
-expect 1 + -1002 >= -2500 && 1 + -1002 < -1000 ==> r0 == (true, 1 + -1002 - 1000);
-expect 1 + -1002 >= -1000 ==> r0 == (true, 1 + -1002);
-}
-method {:test} Test2() {
-expect 1 > 0, "If this check fails at runtime, the test does not meet the preconditions";
-var r0 := PostTransactionModule.PostTransaction(1, -2502);
-expect 1 + -2502 < -2500 ==> r0 == (false, 1);
-expect 1 + -2502 >= -2500 && 1 + -2502 < -1000 ==> r0 == (true, 1 + -2502 - 1000);
-expect 1 + -2502 >= -1000 ==> r0 == (true, 1 + -2502);
-}
+  import PostTransactionModule
 
+  method {:test} Test0() {
+    var accepted, newBalance := PostTransactionModule.PostTransaction(1, -963);
+    expect accepted && newBalance == -962;
+  }
+
+  method {:test} Test1() {
+    var accepted, newBalance := PostTransactionModule.PostTransaction(1, -1002);
+    expect accepted && newBalance == -2001;
+  }
+
+  method {:test} Test2() {
+    var accepted, newBalance := PostTransactionModule.PostTransaction(1, -2502);
+    expect !accepted && newBalance == 1;
+  }
+
+  method {:test} Test3() {
+    var accepted, newBalance := PostTransactionModule.PostTransaction(-500, 2000);
+    expect accepted && newBalance == 1500;
+  }
+
+  method {:test} Test4() {
+    var accepted, newBalance := PostTransactionModule.PostTransaction(-3000, 500);
+    expect accepted && newBalance == -2500;
+  }
 }

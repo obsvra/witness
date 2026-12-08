@@ -128,6 +128,8 @@ class ExportedSignature:
     return_name: str | None
     return_type: str | None
     datatypes: list[DatatypeDef] = field(default_factory=list)
+    return_fields: list[tuple[str, str]] = field(default_factory=list)
+    is_multi_return: bool = False
 
 
 @dataclass(frozen=True)
@@ -253,7 +255,19 @@ def parse_primary_signature(dfy_source: str, method_name: str | None = None) -> 
     name, params_raw, returns_raw = chosen
     params = _parse_param_list(params_raw)
     returns = _parse_param_list(returns_raw)
-    ret_name, ret_type = returns[0] if returns else (None, None)
+    if len(returns) > 1:
+        ret_name = "result"
+        ret_type = "(" + ", ".join(t for _, t in returns) + ")"
+        return_fields = list(returns)
+        is_multi_return = True
+    elif len(returns) == 1:
+        ret_name, ret_type = returns[0]
+        return_fields = []
+        is_multi_return = False
+    else:
+        ret_name, ret_type = None, None
+        return_fields = []
+        is_multi_return = False
     return ExportedSignature(
         method_name=name,
         python_name=_to_snake_case(name),
@@ -262,6 +276,8 @@ def parse_primary_signature(dfy_source: str, method_name: str | None = None) -> 
         return_name=ret_name,
         return_type=ret_type,
         datatypes=parse_datatypes(dfy_source),
+        return_fields=return_fields,
+        is_multi_return=is_multi_return,
     )
 
 

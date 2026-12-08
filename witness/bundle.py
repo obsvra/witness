@@ -311,7 +311,24 @@ def _build_contract_checkers_source(
             ret_nat_guards.append(f"({rname} >= 0)")
         else:
             widened_rets.append(f"{rname}: {rt}")
-    post_param_sig = ", ".join(widened_params + widened_rets)
+    ret_bindings = ""
+    if len(returns) > 1:
+        used_names = {p for p, _ in sig.params} | {r for r, _ in returns}
+        res_param = "witnessResult"
+        if res_param in used_names:
+            idx_suffix = 0
+            while f"witnessResult{idx_suffix}" in used_names:
+                idx_suffix += 1
+            res_param = f"witnessResult{idx_suffix}"
+        widened_tuple_types = ["int" if rt.strip() == "nat" else rt.strip() for _, rt in returns]
+        tuple_type = f"({', '.join(widened_tuple_types)})"
+        post_param_sig = ", ".join(widened_params + [f"{res_param}: {tuple_type}"])
+        ret_bindings = "\n  ".join(
+            f"var {rname} := {res_param}.{idx};" for idx, (rname, _) in enumerate(returns)
+        )
+    else:
+        post_param_sig = ", ".join(widened_params + widened_rets)
+    body_prefix = f"{ret_bindings}\n  " if ret_bindings else ""
 
     decls: list[str] = []
     pre_name: str | None = f"pre{pascal}" if include_pre else None
@@ -337,7 +354,7 @@ def _build_contract_checkers_source(
         post_terms = ret_nat_guards + [f"({c})" for c in ensures]
         full_post_terms = pre_terms + post_terms if pre_terms else post_terms
         post_expr = " && ".join(full_post_terms) if full_post_terms else "true"
-        decls.append(f"function {post_name}({post_param_sig}): bool\n{{\n  {post_expr}\n}}")
+        decls.append(f"function {post_name}({post_param_sig}): bool\n{{\n  {body_prefix}{post_expr}\n}}")
 
     post_clause_names: list[str | None] = []
     if include_individual and ensures and returns:
@@ -351,7 +368,7 @@ def _build_contract_checkers_source(
                 # sequence/array bounds (e.g. `|shares| == numRecipients`) hold.
                 terms = pre_terms + ret_nat_guards + [f"({c})" for c in ensures[: idx + 1]]
                 expr = " && ".join(terms)
-                decls.append(f"function {cname}({post_param_sig}): bool\n{{\n  {expr}\n}}")
+                decls.append(f"function {cname}({post_param_sig}): bool\n{{\n  {body_prefix}{expr}\n}}")
     else:
         post_clause_names = [None for _ in ensures]
 

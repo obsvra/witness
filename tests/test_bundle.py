@@ -29,10 +29,35 @@ from tests.test_horizontal_build import (
     RECORD_SEQ_DFY,
     SPLIT_PAYMENT_DFY,
     TAGGED_SUM_DFY,
-    TUPLE_DFY,
     _resolve_dafny,
     _resolve_java_tools,
 )
+
+NAMED_POST_TRANSACTION_DFY = """\
+method PostTransaction(balanceCents: int, transactionCents: int) returns (accepted: bool, newBalance: int)
+  ensures transactionCents >= 0 ==> accepted && newBalance == balanceCents + transactionCents
+  ensures transactionCents < 0 && balanceCents + transactionCents < -2500 ==> !accepted && newBalance == balanceCents
+  ensures transactionCents < 0 && balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> accepted && newBalance == balanceCents + transactionCents - 1000
+  ensures transactionCents < 0 && balanceCents + transactionCents >= -1000 ==> accepted && newBalance == balanceCents + transactionCents
+{
+  if transactionCents >= 0 {
+    accepted := true;
+    newBalance := balanceCents + transactionCents;
+  } else {
+    var candidate := balanceCents + transactionCents;
+    if candidate < -2500 {
+      accepted := false;
+      newBalance := balanceCents;
+    } else if candidate < -1000 {
+      accepted := true;
+      newBalance := candidate - 1000;
+    } else {
+      accepted := true;
+      newBalance := candidate;
+    }
+  }
+}
+"""
 from witness.bundle import (
     BUNDLE_FORMAT_VERSION,
     DSSE_PAYLOAD_TYPE,
@@ -131,7 +156,7 @@ class TestLiveJvmBundleEndToEnd(unittest.TestCase):
             sum_dfy = tmp_path / "safe_divide.dfy"
             sum_dfy.write_text(TAGGED_SUM_DFY)
             tup_dfy = tmp_path / "post_transaction.dfy"
-            tup_dfy.write_text(TUPLE_DFY)
+            tup_dfy.write_text(NAMED_POST_TRANSACTION_DFY)
 
             priv_pem = tmp_path / "signing.pem"
             pub_pem = tmp_path / "signing.pub.pem"
@@ -231,6 +256,10 @@ class TestLiveJvmBundleEndToEnd(unittest.TestCase):
             self.assertIsNone(pt["locked_spec_hash"])
             self.assertEqual(pt["return_shape"], "tuple")
             self.assertEqual(pt["java_return_type"], "dafny.Tuple2")
+            self.assertEqual([r["name"] for r in pt["results"]], ["accepted", "newBalance"])
+            self.assertEqual(pt["parameters"][0]["range"], {"min": None, "max": None})
+            self.assertEqual(pt["contracts"]["pre_check_method"], "prePostTransaction")
+            self.assertEqual(pt["contracts"]["post_check_method"], "postPostTransaction")
 
             # Live Pure-Java 17+ Consumer Test:
             # Verify Sigstore v0.3 `bundle.sigstore.json` (DSSEv1 PAE Ed25519 + in-toto subjects)
@@ -332,10 +361,32 @@ public class ConsumerCheck {
       assert Boolean.FALSE.equals(postSp.invoke(null, BigInteger.valueOf(100), BigInteger.valueOf(3), badShares));
 
       Class<?> ptCls = Class.forName("witness.bundle.post_transaction.__default", true, loader);
+      Method prePt = ptCls.getMethod("prePostTransaction", BigInteger.class, BigInteger.class);
       Method ptMethod = ptCls.getMethod("PostTransaction", BigInteger.class, BigInteger.class);
-      Object tup = ptMethod.invoke(null, BigInteger.valueOf(10), BigInteger.valueOf(-35));
-      assert Boolean.TRUE.equals(tup.getClass().getMethod("dtor__0").invoke(tup));
-      assert BigInteger.valueOf(-35).equals(tup.getClass().getMethod("dtor__1").invoke(tup));
+      Class<?> tup2Cls = Class.forName("dafny.Tuple2", true, loader);
+      Method postPt = ptCls.getMethod("postPostTransaction", BigInteger.class, BigInteger.class, tup2Cls);
+
+      // Deposit into an overdrawn account must succeed (no `balanceCents > 0` bug).
+      assert Boolean.TRUE.equals(prePt.invoke(null, BigInteger.valueOf(-500), BigInteger.valueOf(2000)));
+      Object depTup = ptMethod.invoke(null, BigInteger.valueOf(-500), BigInteger.valueOf(2000));
+      assert Boolean.TRUE.equals(depTup.getClass().getMethod("dtor__0").invoke(depTup));
+      assert BigInteger.valueOf(1500).equals(depTup.getClass().getMethod("dtor__1").invoke(depTup));
+      assert Boolean.TRUE.equals(postPt.invoke(null, BigInteger.valueOf(-500), BigInteger.valueOf(2000), depTup));
+
+      // Overdraft with penalty and rejected overdraft also pass postPostTransaction:
+      Object penTup = ptMethod.invoke(null, BigInteger.valueOf(1000), BigInteger.valueOf(-2001));
+      assert Boolean.TRUE.equals(penTup.getClass().getMethod("dtor__0").invoke(penTup));
+      assert BigInteger.valueOf(-2001).equals(penTup.getClass().getMethod("dtor__1").invoke(penTup));
+      assert Boolean.TRUE.equals(postPt.invoke(null, BigInteger.valueOf(1000), BigInteger.valueOf(-2001), penTup));
+
+      Object rejTup = ptMethod.invoke(null, BigInteger.valueOf(1000), BigInteger.valueOf(-4000));
+      assert Boolean.FALSE.equals(rejTup.getClass().getMethod("dtor__0").invoke(rejTup));
+      assert BigInteger.valueOf(1000).equals(rejTup.getClass().getMethod("dtor__1").invoke(rejTup));
+      assert Boolean.TRUE.equals(postPt.invoke(null, BigInteger.valueOf(1000), BigInteger.valueOf(-4000), rejTup));
+
+      // Corrupted tuple result must fail postPostTransaction:
+      Object badTup = tup2Cls.getConstructor(Object.class, Object.class).newInstance(Boolean.TRUE, BigInteger.valueOf(9999));
+      assert Boolean.FALSE.equals(postPt.invoke(null, BigInteger.valueOf(-500), BigInteger.valueOf(2000), badTup));
     }
     System.out.println("BUNDLE_JAVA_OK");
   }

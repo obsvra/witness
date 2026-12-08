@@ -92,9 +92,9 @@ Top-level fields:
 | `invocation` | `{"kind": "static", "class": "witness.bundle.<snake>.__default", "method": "<MethodName>"}`. |
 | `numeric_semantics` | Exact numeric semantics assumed by the proof (`"BigInteger"`, `"IEEE_double"`, `"BigInteger+IEEE_double"`, or `"none"`). |
 | `parameters` | Ordered list of `{"name", "witness_type", "java_type", "range"}` (`range` is `{"min": int\|null, "max": int\|null}` or `null`). |
-| `results` | Ordered list of return slots (`{"name", "witness_type", "java_type", "range"}`), handling single returns and tuple/multi-out slots cleanly. |
+| `results` | Ordered list of return slots (`{"name", "witness_type", "java_type", "range"}`). Native Dafny multi-return signatures (`returns (accepted: bool, newBalance: int)`) emit each return slot with its declared name (`"accepted"`, `"newBalance"`). |
 | `return_shape` | `"void"`, `"single"`, or `"tuple"`. |
-| `java_return_type` | Exact JVM return type on the static target method (e.g. `dafny.DafnySequence`, `dafny.Tuple2`, `java.math.BigInteger`, `boolean`). |
+| `java_return_type` | Exact JVM return type on the static target method (e.g. `dafny.DafnySequence`, `dafny.Tuple2`, `java.math.BigInteger`, `boolean`). Note: even when a method uses named Dafny multi-returns, `post<Method>` takes `(parameters..., dafny.TupleN)`. |
 | `contracts` | `pre_check_method` (e.g. `"preSplitPayment"`), `post_check_method` (`"postSplitPayment"`), plus `preconditions[]` and `postconditions[]` with `{"text", "check_method"}` (`check_method` is a public static `boolean` method on `invocation.class`, or `null` if ghost-only). |
 | `spec_lock_status` | `"locked"` when backed by `specs/<Method>.locked.json`, otherwise `"inline"`. |
 | `locked_spec_hash` | SHA-256 of `specs/<Method>.locked.json` when locked, otherwise `null`. |

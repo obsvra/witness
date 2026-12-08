@@ -1,8 +1,23 @@
-method PostTransaction(balanceCents: int, transactionCents: int) returns (result: (bool, int))
-  requires balanceCents > 0
-  ensures balanceCents + transactionCents < -2500 ==> result == (false, balanceCents)
-  ensures balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> result == (true, balanceCents + transactionCents - 1000)
-  ensures balanceCents + transactionCents >= -1000 ==> result == (true, balanceCents + transactionCents)
+method PostTransaction(balanceCents: int, transactionCents: int) returns (accepted: bool, newBalance: int)
+  ensures transactionCents >= 0 ==> accepted && newBalance == balanceCents + transactionCents
+  ensures transactionCents < 0 && balanceCents + transactionCents < -2500 ==> !accepted && newBalance == balanceCents
+  ensures transactionCents < 0 && balanceCents + transactionCents >= -2500 && balanceCents + transactionCents < -1000 ==> accepted && newBalance == balanceCents + transactionCents - 1000
+  ensures transactionCents < 0 && balanceCents + transactionCents >= -1000 ==> accepted && newBalance == balanceCents + transactionCents
 {
-var newBalance := balanceCents + transactionCents; if newBalance < -2500 { result := (false, balanceCents); } else if newBalance < -1000 { result := (true, newBalance - 1000); } else { result := (true, newBalance); }
+  if transactionCents >= 0 {
+    accepted := true;
+    newBalance := balanceCents + transactionCents;
+  } else {
+    var candidate := balanceCents + transactionCents;
+    if candidate < -2500 {
+      accepted := false;
+      newBalance := balanceCents;
+    } else if candidate < -1000 {
+      accepted := true;
+      newBalance := candidate - 1000;
+    } else {
+      accepted := true;
+      newBalance := candidate;
+    }
+  }
 }
