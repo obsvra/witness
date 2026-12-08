@@ -124,6 +124,17 @@ def _collect_bundle_context(
     warnings = list(res.warnings)
     sig_path = bundle_dir / SIGSTORE_BUNDLE_FILENAME
 
+    key_colocated = False
+    if public_key is not None:
+        try:
+            key_colocated = public_key.resolve().is_relative_to(bundle_dir.resolve())
+        except (OSError, ValueError):
+            key_colocated = False
+        if key_colocated:
+            warnings.append(
+                "Public key was loaded from inside the bundle directory; obtain and pin the signer's public key out-of-band before trusting."
+            )
+
     if not sig_path.exists():
         if not allow_unsigned:
             return (
@@ -156,12 +167,12 @@ def _collect_bundle_context(
 
     artifacts: list[dict[str, str]] = [
         {
-            "name": code_filename,
+            "name": f"./{code_filename}",
             "sha256": str(code_info.get("sha256", "")),
             "detail": f"{code_info.get('size_bytes', 0)} bytes",
         },
         {
-            "name": "witness-manifest.json",
+            "name": "./witness-manifest.json",
             "sha256": _sha256_file(bundle_dir / "witness-manifest.json"),
             "detail": f"format_version {manifest.get('format_version', '1')}",
         },
@@ -169,7 +180,7 @@ def _collect_bundle_context(
     if sig_path.exists():
         artifacts.append(
             {
-                "name": SIGSTORE_BUNDLE_FILENAME,
+                "name": f"./{SIGSTORE_BUNDLE_FILENAME}",
                 "sha256": _sha256_file(sig_path),
                 "detail": WITNESS_PREDICATE_TYPE,
             }
@@ -177,23 +188,23 @@ def _collect_bundle_context(
     if triage_rel and (bundle_dir / str(triage_rel)).exists():
         artifacts.append(
             {
-                "name": str(triage_rel),
+                "name": f"./{triage_rel}",
                 "sha256": _sha256_file(bundle_dir / str(triage_rel)),
                 "detail": "Stage 0 effectful shell handoff",
             }
         )
 
-    pub_arg = str(public_key or Path("<public-key.pem>"))
     verify_cmds = [
-        f"witness bundle-verify {bundle_dir} --public-key {pub_arg}"
+        "# Run inside the bundle directory with an out-of-band pinned public key:",
+        "witness bundle-verify . --public-key <pinned-public-key.pem>"
         if sig_path.exists()
-        else f"witness bundle-verify {bundle_dir} --allow-unsigned"
+        else "witness bundle-verify . --allow-unsigned",
     ]
     if sig_path.exists():
         verify_cmds.append(
-            f"cosign verify-blob-attestation {bundle_dir / code_filename} \\\n"
-            f"  --bundle {sig_path} \\\n"
-            f"  --key {pub_arg} --new-bundle-format --insecure-ignore-tlog \\\n"
+            f"cosign verify-blob-attestation ./{code_filename} \\\n"
+            f"  --bundle ./{SIGSTORE_BUNDLE_FILENAME} \\\n"
+            "  --key <pinned-public-key.pem> --new-bundle-format --insecure-ignore-tlog \\\n"
             f"  --type {WITNESS_PREDICATE_TYPE}"
         )
 
@@ -203,8 +214,9 @@ def _collect_bundle_context(
         "version": f"v{manifest.get('bundle_version', '0.1.0')}",
         "witness_version": str(manifest.get("witness_version", "")),
         "runtime_label": runtime_label,
-        "target_path": str(bundle_dir),
+        "target_path": f"./{bundle_dir.name}",
         "verification_status": verification_status,
+        "key_colocated": key_colocated,
         "proof_certificate_id": str(manifest.get("proof_certificate_id", "")),
         "spec_hash": str(manifest.get("spec_hash", "")),
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -230,13 +242,22 @@ def _collect_attestation_context(
     warnings: list[str] = []
     sig_obj, statement, _ = _decode_sigstore_envelope(att_path)
     if not isinstance(sig_obj, dict) or not isinstance(statement, dict):
-        return None, "INVALID", [f"Invalid Sigstore bundle JSON: {att_path}"], []
+        return None, "INVALID", [f"Invalid Sigstore bundle JSON: {att_path.name}"], []
     if sig_obj.get("mediaType") != SIGSTORE_BUNDLE_MEDIA_TYPE:
         return None, "INVALID", [f"Unsupported Sigstore mediaType: {sig_obj.get('mediaType')!r}"], []
     if statement.get("predicateType") != WITNESS_BUILD_PREDICATE_TYPE:
         return None, "INVALID", [f"Unexpected predicateType: {statement.get('predicateType')!r}"], []
 
+    key_colocated = False
     if public_key is not None:
+        try:
+            key_colocated = public_key.resolve().parent == att_path.resolve().parent
+        except (OSError, ValueError):
+            key_colocated = False
+        if key_colocated:
+            warnings.append(
+                "Public key sits in the same directory as the attestation; obtain and pin the signer's public key out-of-band before trusting."
+            )
         ver = verify_build_attestation(att_path, public_key=public_key)
         if not ver.valid:
             return None, "INVALID", list(ver.errors), list(ver.warnings)
@@ -284,21 +305,21 @@ def _collect_attestation_context(
     }
     artifacts = [
         {
-            "name": str(s.get("name", "")),
+            "name": f"./{s.get('name', '')}",
             "sha256": str((s.get("digest") or {}).get("sha256", "")),
             "detail": f"target={pred.get('target', '')}",
         }
         for s in subjects
         if isinstance(s, dict)
     ]
-    pub_arg = str(public_key or Path("<public-key.pem>"))
     first_subj = subjects[0].get("name", "<built-artifact>") if subjects else "<built-artifact>"
     verify_cmds = [
-        f"witness attest-verify {att_path} --public-key {pub_arg}",
+        "# Run inside the artifact output directory with an out-of-band pinned public key:",
+        f"witness attest-verify ./{att_path.name} --public-key <pinned-public-key.pem>",
         (
-            f"cosign verify-blob-attestation {att_path.parent / first_subj} \\\n"
-            f"  --bundle {att_path} \\\n"
-            f"  --key {pub_arg} --new-bundle-format --insecure-ignore-tlog \\\n"
+            f"cosign verify-blob-attestation ./{first_subj} \\\n"
+            f"  --bundle ./{att_path.name} \\\n"
+            "  --key <pinned-public-key.pem> --new-bundle-format --insecure-ignore-tlog \\\n"
             f"  --type {WITNESS_BUILD_PREDICATE_TYPE}"
         ),
     ]
@@ -309,8 +330,9 @@ def _collect_attestation_context(
         "version": f"format v{pred.get('format_version', '1')}",
         "witness_version": str(pred.get("witness_version", "")),
         "runtime_label": f"witness build --target {pred.get('target', '')}",
-        "target_path": str(att_path),
+        "target_path": f"./{att_path.name}",
         "verification_status": verification_status,
+        "key_colocated": key_colocated,
         "proof_certificate_id": str(pred.get("proof_certificate_id", "")),
         "spec_hash": str(pred.get("spec_hash", "")),
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -366,21 +388,93 @@ def _resolve_problem_statement(ctx: dict[str, Any]) -> tuple[str | None, str]:
     return None, ""
 
 
-def _stamp_spec(status: str) -> tuple[str, str, str]:
+def _collect_shell_obligations(ctx: dict[str, Any]) -> list[dict[str, str]]:
+    """Collect preconditions & parameter bounds that Dafny assumes on entry (not runtime-enforced)."""
+    obligations: list[dict[str, str]] = []
+    for fn in ctx.get("functions", []):
+        if not isinstance(fn, dict):
+            continue
+        fn_name = str(fn.get("name") or "Method")
+        inv = fn.get("invocation") or {}
+
+        # State initializer preconditions/ranges for state_passing functions.
+        if inv.get("kind") == "state_passing":
+            init = inv.get("initializer") or {}
+            init_name = str(init.get("method") or "InitState")
+            init_guard = str(init.get("pre_check_method") or "")
+            init_checks: list[str] = []
+            for p in init.get("parameters") or []:
+                rng = p.get("range")
+                if isinstance(rng, dict):
+                    p_name = str(p.get("name", "arg"))
+                    if rng.get("min") is not None:
+                        init_checks.append(f"{p_name} >= {rng['min']}")
+                    if rng.get("max") is not None:
+                        init_checks.append(f"{p_name} <= {rng['max']}")
+            if init_checks:
+                obligations.append(
+                    {
+                        "entrypoint": f"{init_name}(...)",
+                        "condition": " && ".join(init_checks),
+                        "guard": init_guard or "caller input check",
+                        "why": f"Assumed before initializing state for {fn_name}; runtime bytecode skips preconditions.",
+                    }
+                )
+
+        contracts = fn.get("contracts") or {}
+        reqs = contracts.get("preconditions") or contracts.get("requires") or []
+        pre_guard = str(contracts.get("pre_check_method") or "")
+        for c in reqs:
+            txt = str(c.get("text") or "").strip()
+            if not txt:
+                continue
+            obligations.append(
+                {
+                    "entrypoint": f"{fn_name}(...)",
+                    "condition": txt,
+                    "guard": str(c.get("check_method") or pre_guard or "caller input check"),
+                    "why": "Precondition assumed by formal proof; compiled bytecode does not reject invalid callers unless guarded.",
+                }
+            )
+    return obligations
+
+
+def _stamp_spec(ctx: dict[str, Any]) -> tuple[str, str, str]:
+    status = str(ctx.get("verification_status", "INVALID"))
+    wver = str(ctx.get("witness_version") or "0.3.0")
+    ts = str(ctx.get("generated_at") or "")
+    colocated_note = (
+        " Warning: public key was read from inside the bundle directory; pin the signer's key out-of-band before trusting."
+        if ctx.get("key_colocated")
+        else " Obtain and pin the signer's public key out-of-band before trusting."
+    )
     if status == "SIGNATURE_VERIFIED":
-        return "VERIFIED · SIGNATURE CONFIRMED", "stamp-verified", "Artifact digests, formal purity, and cryptographic DSSE signature verified against pinned public key."
+        return (
+            "VERIFIED · SIGNATURE CONFIRMED",
+            "stamp-verified",
+            f"Checked by Witness {wver} at {ts}. Digests, purity scan, and DSSE signature matched the supplied key ({colocated_note.strip()} Offline verification skips tlog via --insecure-ignore-tlog). This memo is a summary claim; Section 4 commands reproduce the evidence.",
+        )
     if status == "DIGESTS_VERIFIED":
-        return "VERIFIED · DIGESTS ONLY", "stamp-unknown", "Artifact digests, manifest schema, and formal purity verified. Cryptographic DSSE signature present; re-run with --public-key to verify signer."
+        return (
+            "VERIFIED · DIGESTS ONLY",
+            "stamp-unknown",
+            f"Checked by Witness {wver} at {ts}. Digests, manifest schema, and purity scan matched locally, but cryptographic DSSE signature was NOT checked (--public-key omitted). Re-run Section 4 commands with an out-of-band pinned public key.",
+        )
     if status == "UNSIGNED":
-        return "UNSIGNED DEV ARTIFACT", "stamp-unknown", "Artifact digests and purity verified, but no Sigstore bundle signature is attached."
+        return (
+            "UNSIGNED DEV ARTIFACT",
+            "stamp-unknown",
+            f"Checked by Witness {wver} at {ts}. Artifact digests and purity verified, but no Sigstore signature is attached.",
+        )
     return "VERIFICATION FAILED", "stamp-refuted", "Artifact verification failed."
 
 
 def render_statement_markdown(ctx: dict[str, Any]) -> str:
-    stamp_title, _, stamp_desc = _stamp_spec(ctx["verification_status"])
+    stamp_title, _, stamp_desc = _stamp_spec(ctx)
     tc = ctx.get("toolchain") or {}
     km = ctx.get("key_meta") or {}
     problem_text, problem_src = _resolve_problem_statement(ctx)
+    obligations = _collect_shell_obligations(ctx)
     lines: list[str] = [
         f"# Witness Verification Statement — {ctx['title']} ({ctx['version']})",
         "",
@@ -390,9 +484,9 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
         f"- **Target / Runtime:** `{ctx['runtime_label']}`",
         f"- **Proof Certificate ID:** `{ctx['proof_certificate_id']}`",
         f"- **Signer Key:** {km.get('algorithm', '—')}"
-        + (f" (SPKI SHA-256 `{km['fingerprint'][:16]}…`)" if km.get("fingerprint") else "")
+        + (f" (SPKI SHA-256 `{km['fingerprint']}`)" if km.get("fingerprint") else "")
         + (f" · hint `{km['hint']}`" if km.get("hint") else ""),
-        f"- **Toolchain:** Dafny `{tc.get('dafny', '—')}` · Z3 `{tc.get('z3', '—')}` · hash `{_short_hash(tc.get('toolchain_hash'))}`",
+        f"- **Toolchain:** Dafny `{tc.get('dafny', '—')}` · Z3 `{tc.get('z3', '—')}` · hash `{tc.get('toolchain_hash') or '—'}`",
         f"- **Generated (UTC):** `{ctx['generated_at']}`",
         "",
         "---",
@@ -442,7 +536,13 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
                 lines.append(f"  - `{clause.get('text', '')}`")
         lines.append("")
 
-    lines.append("## 2. Confirmed Behavioral Testimony")
+    lines.append("## 2. Confirmed Behavioral Testimony (Sampled Interview Transcript)")
+    lines.append("")
+    lines.append(
+        "_Sampled edge-case questions surfaced during adversarial specification review. "
+        "This transcript records resolved ambiguities — not an exhaustive test matrix; "
+        "formal guarantees over all valid inputs are defined by Section 1._"
+    )
     lines.append("")
     any_confirmations = False
     for fn in ctx.get("functions", []):
@@ -452,22 +552,52 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
         any_confirmations = True
         who = fn.get("confirmed_by") or "Recorded confirmation"
         when = fn.get("confirmed_at") or ""
-        lines.append(f"### `{fn.get('name')}` — Confirmed by {who}" + (f" ({when})" if when else ""))
+        lines.append(
+            f"### `{fn.get('name')}` — Recorded by bundle signer as confirmed by {who}"
+            + (f" ({when})" if when else "")
+            + " *(manifest metadata — not an individual cryptographic signature)*"
+        )
         lines.append("")
-        lines.append("| Case Inputs | Output | Decision | Policy / Concern |")
+        lines.append("| Case Inputs | Output | Decision | Adversarial Question & Recorded Note |")
         lines.append("|---|---|---|---|")
         for c in confs:
-            decision = "CONFIRMED" if c.get("accepted", True) else "REJECTED"
-            note = c.get("note") or c.get("human_concern") or ""
+            decision = "✓ CONFIRMED" if c.get("accepted", True) else "✕ REJECTED"
+            question = str(c.get("human_concern") or "").strip()
+            note = str(c.get("note") or "").strip()
+            detail_parts = []
+            if question:
+                detail_parts.append(f"**Question:** {question}")
+            if note and note != question:
+                detail_parts.append(f"**Recorded note:** {note}")
             lines.append(
-                f"| `{_format_inputs(c.get('inputs'))}` | `{c.get('output') or '—'}` | **{decision}** | {note} |"
+                f"| `{_format_inputs(c.get('inputs'))}` | `{c.get('output') or '—'}` | **{decision}** | {' '.join(detail_parts)} |"
             )
         lines.append("")
     if not any_confirmations:
-        lines.append("_No human edge-case confirmation transcript recorded in this manifest._")
+        lines.append("_No edge-case confirmation interview transcript recorded in this manifest._")
         lines.append("")
 
-    lines.append("## 3. Explicitly Excluded Effectful Shell (`triage.json`)")
+    lines.append("## 3. Host Shell Obligations & Explicitly Excluded Effectful Shell")
+    lines.append("")
+    lines.append("### Host Shell Obligations (Assumed by Proof)")
+    lines.append("")
+    if obligations:
+        lines.append(
+            "_Compiled Dafny bytecode does not check preconditions at run time. "
+            "The host shell MUST enforce these entry conditions (or invoke the exported `pre*` checker) before calling the verified kernel:_"
+        )
+        lines.append("")
+        lines.append("| Entrypoint | Precondition Assumed | Exported Runtime Guard | Obligation |")
+        lines.append("|---|---|---|---|")
+        for ob in obligations:
+            lines.append(
+                f"| `{ob['entrypoint']}` | `{ob['condition']}` | `{ob['guard']}` | {ob['why']} |"
+            )
+    else:
+        lines.append("_None — exported functions in Section 1 impose no entry preconditions._")
+    lines.append("")
+
+    lines.append("### Excluded Effectful Components (`triage.json`)")
     lines.append("")
     triage = ctx.get("triage")
     if isinstance(triage, dict):
@@ -509,10 +639,11 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
 
 def render_statement_html(ctx: dict[str, Any]) -> str:
     esc = html.escape
-    stamp_title, stamp_cls, stamp_desc = _stamp_spec(ctx["verification_status"])
+    stamp_title, stamp_cls, stamp_desc = _stamp_spec(ctx)
     tc = ctx.get("toolchain") or {}
     km = ctx.get("key_meta") or {}
     att = ctx.get("attestations") or {}
+    obligations = _collect_shell_obligations(ctx)
     logo_svg = _load_logo_svg()
 
     fn_blocks: list[str] = []
@@ -546,9 +677,9 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
         clauses_html = f'<ul class="clause-list">{"".join(clause_items)}</ul>' if clause_items else ""
 
         lock_badge = (
-            f'<span class="badge badge-verified">SPEC LOCKED · {esc(_short_hash(fn.get("locked_spec_hash"), 12))}</span>'
+            f'<span class="badge badge-verified">&#10003; SPEC LOCKED · {esc(_short_hash(fn.get("locked_spec_hash"), 12))}</span>'
             if lock_status == "locked"
-            else '<span class="badge badge-unknown">SPEC INLINE</span>'
+            else '<span class="badge badge-unknown">! SPEC INLINE</span>'
         )
         fn_blocks.append(
             f"""
@@ -556,7 +687,7 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
               <div class="card-head">
                 <div>
                   <span class="fn-name mono">{esc(str(fn.get("name", "")))}</span>
-                  <span class="badge badge-verified">{esc(str(fn.get("verdict", "VERIFIED")))}</span>
+                  <span class="badge badge-verified">&#10003; {esc(str(fn.get("verdict", "VERIFIED")))}</span>
                   <span class="badge badge-neutral">{esc(str(fn.get("purity", "pure")).upper())}</span>
                   {lock_badge}
                 </div>
@@ -581,9 +712,15 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
         for c in confs:
             accepted = bool(c.get("accepted", True))
             badge_cls = "badge-verified" if accepted else "badge-refuted"
-            badge_txt = "CONFIRMED" if accepted else "REJECTED"
-            note = str(c.get("note") or "")
-            concern = str(c.get("human_concern") or "")
+            badge_txt = "&#10003; CONFIRMED" if accepted else "&#10005; REJECTED"
+            note = str(c.get("note") or "").strip()
+            concern = str(c.get("human_concern") or "").strip()
+            q_html = f'<div class="concern-text"><strong>Question:</strong> {esc(concern)}</div>' if concern else ""
+            n_html = (
+                f'<div class="policy-note"><strong>Recorded note:</strong> {esc(note)}</div>'
+                if note and note != concern
+                else ""
+            )
             rows.append(
                 f"""
                 <tr>
@@ -592,10 +729,7 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
                     <div class="arrow-out">&rarr; {esc(str(c.get("output") or "—"))}</div>
                   </td>
                   <td><span class="badge {badge_cls}">{badge_txt}</span></td>
-                  <td>
-                    <div class="concern-text">{esc(concern)}</div>
-                    {f'<div class="policy-note">{esc(note)}</div>' if note and note != concern else ''}
-                  </td>
+                  <td>{q_html}{n_html}</td>
                 </tr>
                 """
             )
@@ -604,11 +738,16 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
             <div class="conf-group">
               <div class="conf-meta">
                 <span class="mono"><strong>{esc(str(fn.get("name", "")))}</strong></span>
-                <span class="muted small">Confirmed by <strong>{esc(str(who))}</strong>{f' · {esc(str(when))}' if when else ''}</span>
+                <span class="muted small">Recorded by bundle signer as confirmed by <strong>{esc(str(who))}</strong>{f' · {esc(str(when))}' if when else ''} (manifest metadata — not an individual cryptographic signature)</span>
               </div>
               <table class="ledger-table">
+                <caption class="table-caption">Sampled adversarial confirmation interview decisions for {esc(str(fn.get("name", "")))}</caption>
                 <thead>
-                  <tr><th>Witness Case (Inputs &rarr; Output)</th><th>Decision</th><th>Human Intent &amp; Policy Decision</th></tr>
+                  <tr>
+                    <th scope="col">Witness Case (Inputs &rarr; Output)</th>
+                    <th scope="col">Decision</th>
+                    <th scope="col">Adversarial Question &amp; Recorded Note</th>
+                  </tr>
                 </thead>
                 <tbody>{"".join(rows)}</tbody>
               </table>
@@ -616,9 +755,33 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
             """
         )
     if not conf_blocks:
-        conf_html = '<p class="empty-note">No per-example human confirmation transcript was recorded in this artifact\'s manifest.</p>'
+        conf_html = '<p class="empty-note">No per-example confirmation interview transcript was recorded in this artifact\'s manifest.</p>'
     else:
         conf_html = "".join(conf_blocks)
+
+    if obligations:
+        ob_rows = "".join(
+            f"""
+            <tr>
+              <td class="mono"><strong>{esc(ob["entrypoint"])}</strong></td>
+              <td class="mono"><code>{esc(ob["condition"])}</code></td>
+              <td class="mono"><code>{esc(ob["guard"])}</code></td>
+              <td class="muted">{esc(ob["why"])}</td>
+            </tr>
+            """
+            for ob in obligations
+        )
+        obligations_html = (
+            '<div class="obligation-box">'
+            '<div class="subsection-title">Host Shell Obligations (Assumed by Proof)</div>'
+            '<p class="triage-scope muted">Compiled Dafny bytecode does <strong>not</strong> enforce preconditions at run time. The host shell <strong>MUST</strong> check these conditions (or invoke the exported <code>pre*</code> runtime guard) before calling the verified kernel:</p>'
+            '<table class="ledger-table">'
+            '<caption class="table-caption">Entry preconditions and runtime guard methods required of the host shell</caption>'
+            '<thead><tr><th scope="col">Entrypoint</th><th scope="col">Precondition Assumed</th><th scope="col">Exported Runtime Guard</th><th scope="col">Host Obligation</th></tr></thead>'
+            f'<tbody>{ob_rows}</tbody></table></div>'
+        )
+    else:
+        obligations_html = '<p class="empty-note">No entry preconditions are assumed by the exported functions in Section 1.</p>'
 
     problem_text, problem_src = _resolve_problem_statement(ctx)
     if problem_text:
@@ -646,9 +809,11 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
                 for u in unprov
             )
             shell_html = (
+                '<div class="subsection-title" style="margin-top:12px;">Excluded Effectful Components (triage.json)</div>'
                 '<p class="triage-scope muted">The following effectful components from the Section 0 problem statement are explicitly excluded from the formal proof and delegated to the host shell:</p>'
                 '<table class="ledger-table">'
-                "<thead><tr><th>Excluded Component</th><th>Boundary Contract (Host Shell)</th><th>Why Unprovable in Pure Core</th></tr></thead>"
+                '<caption class="table-caption">Effectful host shell components excluded from formal verification</caption>'
+                '<thead><tr><th scope="col">Excluded Component</th><th scope="col">Boundary Contract (Host Shell)</th><th scope="col">Why Unprovable in Pure Core</th></tr></thead>'
                 f"<tbody>{triage_rows}</tbody></table>"
             )
         else:
@@ -663,7 +828,8 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
         for flag in ("no_io", "no_clock", "no_threads", "no_random"):
             ok_flag = bool(att.get(flag))
             b_cls = "badge-verified" if ok_flag else "badge-refuted"
-            purity_badges.append(f'<span class="badge {b_cls}">{esc(flag.upper())}: {"TRUE" if ok_flag else "FALSE"}</span>')
+            sym = "&#10003;" if ok_flag else "&#10005;"
+            purity_badges.append(f'<span class="badge {b_cls}">{sym} {esc(flag.upper())}: {"TRUE" if ok_flag else "FALSE"}</span>')
         purity_html = (
             '<div class="purity-bar">'
             f'{"".join(purity_badges)}'
@@ -679,9 +845,14 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
     hint_val = str(km.get("hint") or "")
     hint_suffix = f" · hint {esc(hint_val)}" if hint_val else ""
     key_fp_display = (
-        f'{esc(km.get("algorithm", ""))} · SPKI {esc(_short_hash(km.get("fingerprint"), 16))}'
+        f'{esc(km.get("algorithm", ""))} · SPKI {esc(km.get("fingerprint", ""))}'
         if km.get("fingerprint")
         else f'{esc(km.get("algorithm", ""))}{hint_suffix}'
+    )
+    colocated_banner = (
+        '<div class="warn-banner"><strong>Key Trust Notice:</strong> The public key checked when generating this report came from inside the bundle folder. Obtain and pin the signer\'s public key independently out-of-band before relying on it.</div>'
+        if ctx.get("key_colocated")
+        else ""
     )
 
     return f"""<!DOCTYPE html>
@@ -690,8 +861,7 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Witness Statement — {esc(ctx["title"])}</title>
-  <style>
-    @import url('https://fonts.googleapis.com/css2?family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&family=JetBrains+Mono:wght@400;700&display=swap');
+    <style>
     :root {{
       --surface: #eef1ed;
       --surface-raised: #e3e8e3;
@@ -707,17 +877,17 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
       --refuted-surface: #f6e1db;
       --unknown: #855700;
       --unknown-surface: #f3e7c8;
-      --font-display: "Source Serif 4", "Source Serif Pro", Georgia, serif;
-      --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --font-display: "Source Serif 4", "Source Serif Pro", "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+      --font-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
     }}
     * {{ box-sizing: border-box; }}
     body {{
       margin: 0;
-      padding: 28px 18px 48px;
+      padding: 1.75rem 1.125rem 3rem;
       background: var(--surface);
       color: var(--ink);
       font-family: var(--font-display);
-      font-size: 14px;
+      font-size: 0.9375rem;
       line-height: 1.5;
     }}
     .mono, code, pre {{
@@ -725,27 +895,27 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
       font-variant-ligatures: none;
       font-feature-settings: "calt" 0, "liga" 0;
     }}
-    .small {{ font-size: 12px; }}
+    .small {{ font-size: 0.78rem; }}
     .muted {{ color: var(--ink-secondary); }}
     .page {{
-      max-width: 920px;
+      max-width: 940px;
       margin: 0 auto;
       background: #f7f9f6;
       border: 1px solid var(--border-strong);
-      padding: 28px 32px;
+      padding: 1.75rem 2rem;
     }}
     .masthead {{
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
-      gap: 20px;
-      padding-bottom: 16px;
+      gap: 1.25rem;
+      padding-bottom: 1rem;
       border-bottom: 4px double var(--border-strong);
     }}
     .brand-row {{
       display: flex;
       align-items: flex-start;
-      gap: 14px;
+      gap: 0.875rem;
     }}
     .seal {{
       flex: 0 0 auto;
@@ -755,23 +925,23 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
     }}
     .eyebrow {{
       font-family: var(--font-mono);
-      font-size: 10.5px;
+      font-size: 0.75rem;
       font-weight: 700;
-      letter-spacing: 0.18em;
+      letter-spacing: 0.14em;
       text-transform: uppercase;
       color: var(--accent);
-      margin: 0 0 4px;
+      margin: 0 0 0.25rem;
     }}
     h1 {{
       margin: 0;
-      font-size: 24px;
+      font-size: 1.5rem;
       font-weight: 600;
       line-height: 1.2;
     }}
     .subtitle {{
-      margin: 4px 0 0;
+      margin: 0.25rem 0 0;
       color: var(--ink-secondary);
-      font-size: 13px;
+      font-size: 0.85rem;
     }}
     .stamp-wrap {{
       text-align: right;
@@ -780,10 +950,10 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
     .verdict-stamp {{
       display: inline-block;
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 0.75rem;
       font-weight: 700;
-      letter-spacing: 0.1em;
-      padding: 6px 10px;
+      letter-spacing: 0.08em;
+      padding: 0.375rem 0.625rem;
       border: 2px solid currentColor;
       border-radius: 2px;
       text-transform: uppercase;
@@ -792,61 +962,79 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
     .stamp-unknown {{ color: var(--unknown); background: var(--unknown-surface); }}
     .stamp-refuted {{ color: var(--refuted); background: var(--refuted-surface); }}
     .stamp-desc {{
-      margin: 6px 0 0;
-      max-width: 280px;
-      font-size: 11.5px;
+      margin: 0.4rem 0 0;
+      max-width: 320px;
+      font-size: 0.78rem;
       color: var(--ink-secondary);
     }}
     .print-btn {{
-      margin-top: 8px;
+      margin-top: 0.5rem;
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 0.75rem;
       background: var(--accent);
       color: var(--on-accent);
       border: 1px solid var(--border-strong);
-      padding: 4px 10px;
+      padding: 0.25rem 0.625rem;
       cursor: pointer;
+    }}
+    .warn-banner {{
+      margin-top: 0.75rem;
+      padding: 0.5rem 0.75rem;
+      border: 1px solid var(--unknown);
+      border-left: 4px solid var(--unknown);
+      background: var(--unknown-surface);
+      color: var(--ink);
+      font-size: 0.82rem;
     }}
     .meta-grid {{
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 10px 14px;
-      padding: 12px 0 14px;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.625rem 1rem;
+      padding: 0.75rem 0 0.875rem;
       border-bottom: 1px solid var(--border);
-      font-size: 12px;
+      font-size: 0.8rem;
     }}
     .meta-cell .label {{
       font-family: var(--font-mono);
-      font-size: 10px;
+      font-size: 0.75rem;
       text-transform: uppercase;
-      letter-spacing: 0.12em;
+      letter-spacing: 0.08em;
       color: var(--ink-secondary);
     }}
     .meta-cell .val {{
       margin-top: 2px;
       font-family: var(--font-mono);
-      font-size: 11.5px;
+      font-size: 0.76rem;
       word-break: break-all;
     }}
     section {{
-      margin-top: 18px;
+      margin-top: 1.125rem;
     }}
     h2 {{
       font-family: var(--font-mono);
-      font-size: 11px;
+      font-size: 0.8rem;
       font-weight: 700;
       text-transform: uppercase;
-      letter-spacing: 0.16em;
+      letter-spacing: 0.12em;
       color: var(--ink);
       border-bottom: 1px solid var(--border-strong);
-      padding-bottom: 4px;
-      margin: 0 0 10px;
+      padding-bottom: 0.25rem;
+      margin: 0 0 0.625rem;
+    }}
+    .subsection-title {{
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ink);
+      margin: 0 0 0.25rem;
     }}
     .ledger-card {{
       border: 1px solid var(--border);
       background: var(--surface);
-      padding: 10px 12px;
-      margin-bottom: 10px;
+      padding: 0.625rem 0.75rem;
+      margin-bottom: 0.625rem;
       break-inside: avoid;
     }}
     .card-head {{
@@ -854,22 +1042,22 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
       justify-content: space-between;
       align-items: center;
       flex-wrap: wrap;
-      gap: 8px;
+      gap: 0.5rem;
     }}
     .fn-name {{
-      font-size: 14px;
+      font-size: 0.9375rem;
       font-weight: 700;
-      margin-right: 6px;
+      margin-right: 0.375rem;
     }}
     .badge {{
       display: inline-block;
       font-family: var(--font-mono);
-      font-size: 10px;
+      font-size: 0.75rem;
       font-weight: 700;
       padding: 1px 6px;
       border: 1px solid currentColor;
       border-radius: 2px;
-      letter-spacing: 0.06em;
+      letter-spacing: 0.04em;
       vertical-align: middle;
     }}
     .badge-verified {{ color: var(--verified); background: var(--verified-surface); }}
@@ -877,25 +1065,25 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
     .badge-refuted {{ color: var(--refuted); background: var(--refuted-surface); }}
     .badge-neutral {{ color: var(--ink); background: var(--surface-raised); border-color: var(--border-strong); }}
     .sig-line {{
-      margin-top: 6px;
-      font-size: 12px;
+      margin-top: 0.375rem;
+      font-size: 0.8rem;
       background: var(--surface-raised);
       border-left: 3px solid var(--accent);
-      padding: 4px 8px;
+      padding: 0.25rem 0.5rem;
     }}
     .meta-row {{
-      margin-top: 5px;
-      font-size: 11.5px;
+      margin-top: 0.3125rem;
+      font-size: 0.78rem;
       color: var(--ink-secondary);
     }}
     .fn-requirement {{
-      margin: 7px 0 4px;
-      font-size: 13px;
+      margin: 0.45rem 0 0.25rem;
+      font-size: 0.875rem;
     }}
     .clause-list {{
-      margin: 6px 0 0;
-      padding-left: 16px;
-      font-size: 11.5px;
+      margin: 0.375rem 0 0;
+      padding-left: 1rem;
+      font-size: 0.78rem;
     }}
     .clause-list li {{ margin: 2px 0; }}
     .clause-kw {{
@@ -903,96 +1091,114 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
       font-weight: 700;
       color: var(--accent);
     }}
-    .conf-group {{ margin-bottom: 12px; break-inside: avoid; }}
+    .conf-group {{ margin-bottom: 0.75rem; break-inside: avoid; }}
     .conf-meta {{
       display: flex;
       justify-content: space-between;
       align-items: baseline;
-      margin-bottom: 5px;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.3125rem;
+    }}
+    .table-caption {{
+      caption-side: top;
+      text-align: left;
+      font-size: 0.78rem;
+      color: var(--ink-secondary);
+      margin-bottom: 0.25rem;
     }}
     .ledger-table {{
       width: 100%;
       border-collapse: collapse;
-      font-size: 12.5px;
+      font-size: 0.82rem;
       background: #ffffff;
     }}
     .ledger-table th, .ledger-table td {{
       border: 1px solid var(--border);
-      padding: 6px 8px;
+      padding: 0.375rem 0.5rem;
       text-align: left;
       vertical-align: top;
     }}
     .ledger-table th {{
       font-family: var(--font-mono);
-      font-size: 10px;
+      font-size: 0.75rem;
       text-transform: uppercase;
-      letter-spacing: 0.1em;
+      letter-spacing: 0.06em;
       background: var(--surface-raised);
     }}
-    .case-io {{ font-size: 11.5px; max-width: 310px; word-break: break-word; }}
+    .case-io {{ font-size: 0.78rem; max-width: 310px; word-break: break-word; }}
     .arrow-out {{ color: var(--verified); font-weight: 700; margin-top: 2px; }}
-    .concern-text {{ font-size: 12.5px; }}
+    .concern-text {{ font-size: 0.82rem; }}
     .policy-note {{
-      margin-top: 4px;
-      font-size: 12px;
+      margin-top: 0.25rem;
+      font-size: 0.8rem;
       color: var(--ink-secondary);
       border-left: 2px solid var(--verified);
-      padding-left: 6px;
+      padding-left: 0.375rem;
     }}
     .problem-box {{
       border: 1px solid var(--border);
       border-left: 3px solid var(--border-strong);
       background: var(--surface);
-      padding: 10px 14px;
+      padding: 0.625rem 0.875rem;
     }}
     .problem-text {{
       margin: 0;
-      font-size: 13.5px;
+      font-size: 0.9rem;
+    }}
+    .obligation-box {{
+      border: 1px solid var(--border-strong);
+      border-left: 4px solid var(--accent);
+      background: var(--surface);
+      padding: 0.625rem 0.75rem;
+      break-inside: avoid;
     }}
     .triage-scope {{
-      margin: 0 0 8px;
-      font-size: 12.5px;
+      margin: 0 0 0.5rem;
+      font-size: 0.84rem;
     }}
     .purity-bar {{
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 6px;
-      margin-bottom: 8px;
+      gap: 0.375rem;
+      margin-bottom: 0.5rem;
     }}
-    .digest-cell {{ font-size: 11px; word-break: break-all; }}
+    .digest-cell {{ font-size: 0.75rem; word-break: break-all; }}
     pre.verify-cmd {{
-      margin: 8px 0 0;
-      padding: 10px 12px;
+      margin: 0.5rem 0 0;
+      padding: 0.625rem 0.75rem;
       background: var(--surface-raised);
       border: 1px solid var(--border-strong);
-      font-size: 11.5px;
+      font-size: 0.78rem;
       overflow-x: auto;
       white-space: pre-wrap;
     }}
     .empty-note {{
       color: var(--ink-secondary);
       font-style: italic;
-      margin: 4px 0;
+      margin: 0.25rem 0;
     }}
     footer {{
-      margin-top: 16px;
-      padding-top: 8px;
+      margin-top: 1rem;
+      padding-top: 0.5rem;
       border-top: 1px solid var(--border);
       display: flex;
       justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
       font-family: var(--font-mono);
-      font-size: 10.5px;
+      font-size: 0.75rem;
       color: var(--ink-secondary);
     }}
     @media (max-width: 720px) {{
       .masthead {{ flex-direction: column; }}
       .stamp-wrap {{ text-align: left; }}
-      .meta-grid {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+      .meta-grid {{ grid-template-columns: 1fr; }}
     }}
     @media print {{
       @page {{ size: letter; margin: 0.4in; }}
-      body {{ background: #ffffff; padding: 0; font-size: 11.5px; }}
+      body {{ background: #ffffff; padding: 0; font-size: 0.78rem; }}
       .page {{ border: none; padding: 0; background: #ffffff; max-width: none; }}
       .no-print {{ display: none !important; }}
       .ledger-card {{ background: #f8faf8; }}
@@ -1006,7 +1212,7 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
         {f'<div class="seal">{logo_svg}</div>' if logo_svg else ''}
         <div>
           <p class="eyebrow">OBSVRA · WITNESS VERIFICATION STATEMENT</p>
-          <h1>{esc(ctx["title"])} <span class="muted mono" style="font-size:15px;">{esc(ctx["version"])}</span></h1>
+          <h1>{esc(ctx["title"])} <span class="muted mono" style="font-size:0.95rem;">{esc(ctx["version"])}</span></h1>
           <p class="subtitle">{esc(ctx["runtime_label"])} · {esc(ctx["target_path"])}</p>
         </div>
       </div>
@@ -1016,23 +1222,24 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
         <button class="print-btn no-print" type="button" onclick="window.print()">Print / Save PDF</button>
       </div>
     </header>
+    {colocated_banner}
 
     <div class="meta-grid">
       <div class="meta-cell">
         <div class="label">Proof Certificate ID</div>
-        <div class="val">{esc(_short_hash(ctx.get("proof_certificate_id"), 24))}…</div>
+        <div class="val">{esc(str(ctx.get("proof_certificate_id") or "—"))}</div>
       </div>
       <div class="meta-cell">
-        <div class="label">Signer Attestation</div>
+        <div class="label">Signer Public Key &amp; Fingerprint</div>
         <div class="val">{key_fp_display}</div>
       </div>
       <div class="meta-cell">
         <div class="label">Pinned Prover / Solver</div>
-        <div class="val">Dafny {esc(str(tc.get("dafny", "—")))} · Z3 {esc(str(tc.get("z3", "—")))}</div>
+        <div class="val">Dafny {esc(str(tc.get("dafny", "—")))} · Z3 {esc(str(tc.get("z3", "—")))} · Toolchain {esc(str(tc.get("toolchain_hash") or "—"))}</div>
       </div>
       <div class="meta-cell">
-        <div class="label">Issued (UTC)</div>
-        <div class="val">{esc(ctx["generated_at"])}</div>
+        <div class="label">Checked (UTC)</div>
+        <div class="val">{esc(ctx["generated_at"])} · Witness {esc(ctx.get("witness_version") or "0.3.0")}</div>
       </div>
     </div>
 
@@ -1047,12 +1254,14 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
     </section>
 
     <section>
-      <h2>2. Confirmed Behavioral Testimony (Human Edge-Case Decisions)</h2>
+      <h2>2. Confirmed Behavioral Testimony (Sampled Interview Transcript)</h2>
+      <p class="triage-scope muted">Sampled edge-case questions surfaced during adversarial specification review. This transcript records resolved ambiguities — not an exhaustive test matrix; formal guarantees over all valid inputs are defined by the Section 1 contracts.</p>
       {conf_html}
     </section>
 
     <section>
-      <h2>3. Explicitly Excluded Effectful Shell (triage.json Boundary)</h2>
+      <h2>3. Host Shell Obligations &amp; Explicitly Excluded Effectful Shell</h2>
+      {obligations_html}
       {shell_html}
     </section>
 
@@ -1060,14 +1269,15 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
       <h2>4. Purity Attestations, Artifact Digests &amp; Re-Verification</h2>
       {purity_html}
       <table class="ledger-table">
-        <thead><tr><th>Artifact</th><th>SHA-256 Digest</th><th>Scope / Metadata</th></tr></thead>
+        <caption class="table-caption">Verified artifact SHA-256 digests and cryptographic metadata</caption>
+        <thead><tr><th scope="col">Artifact</th><th scope="col">SHA-256 Digest</th><th scope="col">Scope / Metadata</th></tr></thead>
         <tbody>{artifact_rows}</tbody>
       </table>
       <pre class="verify-cmd">{cmds_text}</pre>
     </section>
 
     <footer>
-      <span>Witness {esc(ctx.get("witness_version") or "0.3.0")} · Toolchain {esc(_short_hash(tc.get("toolchain_hash"), 16))}</span>
+      <span>Witness {esc(ctx.get("witness_version") or "0.3.0")} · Air-gapped single-file report</span>
       <span>Predicate: {esc(ctx.get("predicate_type") or "local-dev")}</span>
     </footer>
   </main>
