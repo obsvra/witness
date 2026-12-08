@@ -1349,6 +1349,7 @@ def build_jvm_bundle(
     allow_unsigned: bool = False,
     triage_path: str | Path | None = None,
     require_locked_specs: bool = False,
+    mutation_check: bool = False,
     dafny_bin: str | Path | None = None,
     toolchain_lock: Path = DEFAULT_TOOLCHAIN_LOCK,
 ) -> BundleResult:
@@ -1624,6 +1625,18 @@ def build_jvm_bundle(
                     "class": f"{internal_pkg}.__default",
                     "method": sig.method_name,
                 }
+
+            if mutation_check:
+                from witness.mutate import run_mutation_analysis
+
+                mut_report = run_mutation_analysis(
+                    dfy_path,
+                    spec_path=locked_cand if locked_cand.exists() else None,
+                    mode="both",
+                    method_name=sig.method_name,
+                    dafny_bin=binary,
+                )
+                audit_meta = {**audit_meta, "spec_strength": mut_report.to_dict(include_all_mutants=False)}
 
             fn_entries.append(
                 {
@@ -2108,6 +2121,7 @@ def build_dotnet_bundle(
     allow_unsigned: bool = False,
     triage_path: str | Path | None = None,
     require_locked_specs: bool = False,
+    mutation_check: bool = False,
     dafny_bin: str | Path | None = None,
     toolchain_lock: Path = DEFAULT_TOOLCHAIN_LOCK,
 ) -> BundleResult:
@@ -2383,6 +2397,18 @@ def build_dotnet_bundle(
                     "type": f"{internal_ns}.__default",
                     "method": sig.method_name,
                 }
+
+            if mutation_check:
+                from witness.mutate import run_mutation_analysis
+
+                mut_report = run_mutation_analysis(
+                    dfy_path,
+                    spec_path=locked_cand if locked_cand.exists() else None,
+                    mode="both",
+                    method_name=sig.method_name,
+                    dafny_bin=binary,
+                )
+                audit_meta = {**audit_meta, "spec_strength": mut_report.to_dict(include_all_mutants=False)}
 
             fn_entries.append(
                 {

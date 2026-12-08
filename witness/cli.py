@@ -52,6 +52,7 @@ from witness.implement import implement_and_verify
 from witness.llm import CLI_PROVIDER_CHOICES
 from witness.lock import load_locked_spec, lock_spec, write_locked_spec
 from witness.manifest import discover_manifest, load_manifest
+from witness.mutate import DEFAULT_MAX_MUTANTS, format_mutation_report_text, run_mutation_analysis
 from witness.repo_verify import (
     render_json_summary,
     render_markdown_summary,
@@ -237,6 +238,7 @@ def bundle_command(
     allow_unsigned: bool = False,
     triage_path: Path | None = None,
     require_locked_specs: bool = False,
+    mutation_check: bool = False,
 ) -> int:
     inputs = list(dfy_paths)
     if manifest_path is not None or not inputs:
@@ -259,6 +261,7 @@ def bundle_command(
         allow_unsigned=allow_unsigned,
         triage_path=triage_path,
         require_locked_specs=require_locked_specs,
+        mutation_check=mutation_check,
     )
     if not res.success:
         print(f"BUNDLE FAILED: {res.error}")
@@ -336,6 +339,29 @@ def statement_command(
         print(f"WROTE STATEMENT [{res.verification_status}]: {res.out_path}")
     else:
         print(res.content, end="")
+    return 0
+
+
+def mutate_command(
+    dfy_path: Path,
+    *,
+    spec_path: Path | None = None,
+    mode: str = "both",
+    output_format: str = "text",
+    max_mutants: int = DEFAULT_MAX_MUTANTS,
+    method_name: str | None = None,
+) -> int:
+    report = run_mutation_analysis(
+        dfy_path,
+        spec_path=spec_path,
+        mode=mode,
+        max_mutants=max_mutants,
+        method_name=method_name,
+    )
+    if output_format == "json":
+        print(json.dumps(report.to_dict(include_all_mutants=True), indent=2))
+    else:
+        print(format_mutation_report_text(report), end="")
     return 0
 
 
@@ -656,6 +682,22 @@ def main(argv: list[str] | None = None) -> int:
     bundle_parser.add_argument("--allow-unsigned", action="store_true", help="Emit bundle without bundle.sigstore.json (local dev only)")
     bundle_parser.add_argument("--triage", dest="triage_path", type=Path, default=None, help="Optional Stage 0 triage.json to include")
     bundle_parser.add_argument("--require-locked-specs", action="store_true", help="Fail if any input lacks specs/<Method>.locked.json")
+    bundle_parser.add_argument(
+        "--mutation-check",
+        action="store_true",
+        help="Run W-2 impl/spec mutation checks and embed signed spec_strength scores in witness-manifest.json",
+    )
+
+    mutate_parser = subparsers.add_parser(
+        "mutate",
+        help="W-2: Measure spec tightness (impl mutants) and testimony coverage (spec boundary mutants)",
+    )
+    mutate_parser.add_argument("dfy_path", type=Path)
+    mutate_parser.add_argument("--spec", dest="spec_path", type=Path, default=None, help="Locked spec JSON with confirmations[]")
+    mutate_parser.add_argument("--mode", choices=("impl", "spec", "both"), default="both")
+    mutate_parser.add_argument("--format", dest="output_format", choices=("text", "json"), default="text")
+    mutate_parser.add_argument("--max-mutants", type=int, default=DEFAULT_MAX_MUTANTS)
+    mutate_parser.add_argument("--method", dest="method_name", default=None)
 
     bundle_verify_parser = subparsers.add_parser(
         "bundle-verify", help="Verify a Witness JVM or .NET bundle's hashes, purity scan, and Sigstore signature"
@@ -707,6 +749,16 @@ def main(argv: list[str] | None = None) -> int:
             allow_unsigned=args.allow_unsigned,
             triage_path=args.triage_path,
             require_locked_specs=args.require_locked_specs,
+            mutation_check=args.mutation_check,
+        )
+    if args.command == "mutate":
+        return mutate_command(
+            args.dfy_path,
+            spec_path=args.spec_path,
+            mode=args.mode,
+            output_format=args.output_format,
+            max_mutants=args.max_mutants,
+            method_name=args.method_name,
         )
     if args.command == "bundle-verify":
         return bundle_verify_command(

@@ -577,6 +577,44 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
         lines.append("_No edge-case confirmation interview transcript recorded in this manifest._")
         lines.append("")
 
+    # W-2 signed spec_strength scores & surviving boundary witnesses (when bundled with --mutation-check).
+    strength_fns = [fn for fn in ctx.get("functions", []) if isinstance(fn.get("spec_strength"), dict)]
+    lines.append("### Spec Tightness & Testimony Coverage (Signed Mutation Score)")
+    lines.append("")
+    if not strength_fns:
+        lines.append("_Spec mutation check not run (pass `--mutation-check` to `witness bundle` to attest spec tightness and testimony coverage)._")
+        lines.append("")
+    else:
+        for fn in strength_fns:
+            ss = fn["spec_strength"]
+            parts = []
+            for key, label in (("spec_tightness", "Spec Tightness (impl)"), ("testimony_coverage", "Testimony Coverage (spec)")):
+                sec = ss.get(key)
+                if not isinstance(sec, dict):
+                    continue
+                sc = sec.get("score")
+                pct = f"{sc * 100:.1f}%" if isinstance(sc, (int, float)) else "n/a"
+                parts.append(
+                    f"**{label}:** `{pct}` (`{sec.get('killed', 0)}` killed, `{sec.get('survived', 0)}` survived, "
+                    f"`{sec.get('equivalent', 0)}` equivalent, `{sec.get('inconclusive', 0)}` inconclusive)"
+                )
+            lines.append(f"- `{fn.get('name', '')}`: " + " · ".join(parts))
+            survivors = []
+            for key in ("spec_tightness", "testimony_coverage"):
+                sec = ss.get(key)
+                if isinstance(sec, dict):
+                    survivors.extend(sec.get("survivors") or [])
+            if survivors:
+                lines.append("")
+                lines.append("| Mode / Mutant | Boundary / Change | Z3 Distinguishing Inputs |")
+                lines.append("|---|---|---|")
+                for s in survivors:
+                    din = _format_inputs(s.get("distinguishing_inputs") or {})
+                    lines.append(
+                        f"| `{s.get('mode', '')}` (`{s.get('operator', '')}`) | `{s.get('original_snippet', '')}` → `{s.get('mutated_snippet', '')}` | `{din or '—'}` |"
+                    )
+        lines.append("")
+
     lines.append("## 3. Host Shell Obligations & Explicitly Excluded Effectful Shell")
     lines.append("")
     lines.append("### Host Shell Obligations (Assumed by Proof)")
@@ -758,6 +796,65 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
         conf_html = '<p class="empty-note">No per-example confirmation interview transcript was recorded in this artifact\'s manifest.</p>'
     else:
         conf_html = "".join(conf_blocks)
+
+    strength_blocks: list[str] = []
+    for fn in ctx.get("functions", []):
+        ss = fn.get("spec_strength")
+        if not isinstance(ss, dict):
+            continue
+        metrics_html: list[str] = []
+        survivor_rows: list[str] = []
+        for key, label in (("spec_tightness", "Spec Tightness (impl mutants)"), ("testimony_coverage", "Testimony Coverage (spec boundary mutants)")):
+            sec = ss.get(key)
+            if not isinstance(sec, dict):
+                continue
+            sc = sec.get("score")
+            pct = f"{sc * 100:.1f}%" if isinstance(sc, (int, float)) else "n/a"
+            survived_n = int(sec.get("survived", 0))
+            badge_cls = "badge-verified" if (sc is not None and survived_n == 0) else "badge-unknown"
+            sym = "&#10003;" if survived_n == 0 else "!"
+            metrics_html.append(
+                f'<div class="strength-stat"><span class="badge {badge_cls}">{sym} {esc(label)}: {esc(pct)}</span> '
+                f'<span class="mono small muted">{sec.get("killed", 0)} killed · {survived_n} survived · '
+                f'{sec.get("equivalent", 0)} equivalent · {sec.get("inconclusive", 0)} inconclusive</span></div>'
+            )
+            for s in sec.get("survivors") or []:
+                din = _format_inputs(s.get("distinguishing_inputs") or {})
+                orig_out = s.get("original_output")
+                mut_out = s.get("mutant_output")
+                out_note = (
+                    f'<div class="small muted">orig={esc(str(orig_out))} · mut={esc(str(mut_out))}</div>'
+                    if orig_out is not None or mut_out is not None
+                    else ""
+                )
+                survivor_rows.append(
+                    f"""
+                    <tr>
+                      <td class="mono"><strong>{esc(str(s.get("mode", "")).upper())}</strong><div class="small muted">{esc(str(s.get("operator", "")))} · {esc(str(s.get("location", "")))}</div></td>
+                      <td class="mono small"><code>{esc(str(s.get("original_snippet", "")))}</code><div class="muted">&rarr; <code>{esc(str(s.get("mutated_snippet", "")))}</code></div></td>
+                      <td class="mono case-io">{esc(din or "—")}{out_note}</td>
+                    </tr>
+                    """
+                )
+        surv_table = (
+            '<table class="ledger-table" style="margin-top:6px;">'
+            '<caption class="table-caption">Surviving mutants &amp; Z3-synthesized unconfirmed boundary inputs</caption>'
+            '<thead><tr><th scope="col">Check / Operator</th><th scope="col">Mutated Boundary</th><th scope="col">Z3 Distinguishing Witness</th></tr></thead>'
+            f'<tbody>{"".join(survivor_rows)}</tbody></table>'
+            if survivor_rows
+            else ""
+        )
+        strength_blocks.append(
+            f'<div class="strength-box"><div class="subsection-title">Spec Strength &amp; Testimony Coverage — {esc(str(fn.get("name", "")))} (Signed)</div>'
+            + "".join(metrics_html)
+            + surv_table
+            + "</div>"
+        )
+    strength_html = (
+        "".join(strength_blocks)
+        if strength_blocks
+        else '<p class="empty-note">Spec mutation check not run (pass <code>--mutation-check</code> to <code>witness bundle</code> to attest spec tightness and testimony coverage).</p>'
+    )
 
     if obligations:
         ob_rows = "".join(
@@ -1153,6 +1250,17 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
       padding: 0.625rem 0.75rem;
       break-inside: avoid;
     }}
+    .strength-box {{
+      margin-top: 0.625rem;
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--verified);
+      background: var(--surface);
+      padding: 0.625rem 0.75rem;
+      break-inside: avoid;
+    }}
+    .strength-stat {{
+      margin: 0.25rem 0;
+    }}
     .triage-scope {{
       margin: 0 0 0.5rem;
       font-size: 0.84rem;
@@ -1257,6 +1365,7 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
       <h2>2. Confirmed Behavioral Testimony (Sampled Interview Transcript)</h2>
       <p class="triage-scope muted">Sampled edge-case questions surfaced during adversarial specification review. This transcript records resolved ambiguities — not an exhaustive test matrix; formal guarantees over all valid inputs are defined by the Section 1 contracts.</p>
       {conf_html}
+      {strength_html}
     </section>
 
     <section>

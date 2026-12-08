@@ -195,10 +195,10 @@ Documents requirements outside the pure verifiable core alongside `boundary_cont
 witness keygen --algorithm ed25519 --out-private jvm.pem --out-public jvm.pub.pem
 witness keygen --algorithm ecdsa-p256 --out-private dotnet.pem --out-public dotnet.pub.pem
 
-# 2. Emit & verify a Verified JVM Bundle
+# 2. Emit & verify a Verified JVM Bundle (add --mutation-check to sign spec tightness & testimony scores)
 witness bundle src/split_payment.dfy src/apply_fee_cap.dfy src/post_transaction.dfy \
   --runtime jvm --out dist/bundles/payments-jvm --name payments-core \
-  --signing-key jvm.pem --require-locked-specs [--triage triage.json]
+  --signing-key jvm.pem --require-locked-specs [--triage triage.json] [--mutation-check]
 witness bundle-verify dist/bundles/payments-jvm --public-key jvm.pub.pem
 
 # 3. Emit & verify a Verified .NET Bundle
