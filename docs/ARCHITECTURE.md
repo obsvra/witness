@@ -45,7 +45,7 @@ flowchart TD
 - **Stages 5 & 7 — Incremental CI, Disambiguation & Multi-Language Build (`witness/repo_verify.py`, `witness/depgraph.py`, `witness/cache.py`, `witness/fuzz.py`, `witness/build.py`, `witness/build_native.py`, `witness/testgen.py`):**
   - **4-part content-addressed cache** `(spec_hash, impl_hash, dep_hash, toolchain_hash)` with topological ordering and transitive `include` / `depends_on` invalidation (`witness verify --all`).
   - **Honest verdict disambiguation:** failed proofs are tested against a fuzz/contract checker to separate **`REFUTED`** (real bug with concrete counterexample, exit `1`) from **`UNKNOWN`** (prover/invariant gap, exit `2`), never conflating the two.
-  - **Verified host-language compilation (`witness build`):** refuses cheating or unproven code (never passes `--no-verify`) and emits idiomatic libraries for **Python, TypeScript/JS, Rust (+ C-ABI `.h`), C# (.NET), and Go** with algebraic `datatype` and tuple marshalling.
+  - **Verified host-language compilation (`witness build`):** refuses cheating or unproven code (never passes `--no-verify`) and emits idiomatic libraries for **Python, TypeScript/JS, Rust (+ C-ABI `.h`), C# (.NET), Go, and Java 17+** with algebraic `datatype` and tuple marshalling.
 
 ---
 

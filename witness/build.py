@@ -36,10 +36,10 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from witness.build_native import build_cs_verified, build_go_verified, build_rs_verified
+from witness.build_native import build_cs_verified, build_go_verified, build_java_verified, build_rs_verified
 from witness.sanity_gate import DEFAULT_DAFNY_PATH, check_anti_cheat
 
-SUPPORTED_TARGETS = ("py", "js", "ts", "go", "cs", "rs")
+SUPPORTED_TARGETS = ("py", "js", "ts", "go", "cs", "rs", "java")
 DEFAULT_TOOLCHAIN_LOCK = Path(__file__).resolve().parent.parent / "witness-toolchain.lock"
 
 _METHOD_HEAD_RE = re.compile(
@@ -841,6 +841,15 @@ def build_verified(
         )
     if target == "rs":
         return build_rs_verified(
+            dfy_path,
+            sig,
+            resolved_out=resolved_out,
+            binary=binary,
+            source_sha=source_sha,
+            toolchain=toolchain,
+        )
+    if target == "java":
+        return build_java_verified(
             dfy_path,
             sig,
             resolved_out=resolved_out,

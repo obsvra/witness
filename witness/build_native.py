@@ -1,22 +1,27 @@
-"""Idiomatic native-target wrappers for Go, Rust, and C# (`witness build`).
+"""Idiomatic native-target wrappers for Go, Rust, C#, and Java (`witness build`).
 
-Takes Dafny 4.11.0's verified compiler output (`dafny translate go|rs|cs
+Takes Dafny 4.11.0's verified compiler output (`dafny translate go|rs|cs|java
 --include-runtime`) and emits self-contained, idiomatic host-language packages
 that completely hide Dafny runtime internals (`_dafny.Int`, `Sequence`,
-`BigInteger`, `DafnyInt`, `Rc<...>`):
+`BigInteger`, `DafnyInt`, `Rc<...>`, `DafnySequence`):
 
-  - `go`: Self-contained Go module (`go.mod` + `<snake>.go` + `internal/`) with
-          native `int64`, `bool`, `string`, `[]T`, idiomatic multiple returns
-          for tuples, typed string enums, structs, and sum-type interfaces.
-  - `rs`: Self-contained Cargo library crate (`Cargo.toml` + `src/lib.rs` +
-          `src/compiled.rs` + bundled `runtime/`) with native `i64`, `bool`,
-          `String`/`&str`, `Vec<T>`, tuples, `pub enum` / `pub struct`, plus
-          optional C-ABI `extern "C"` FFI + `<snake>.h` header for scalar and
-          scalar-tuple functions (ready for C/C++ linking).
-  - `cs`: Self-contained .NET class library (`<Method>.csproj` + `<Method>.cs`
-          + `DafnyCompiled.cs`) with native `long`, `bool`, `string`, `T[]`,
-          ValueTuples, `enum`, `readonly record struct`, and `abstract record`
-          discriminated unions — zero NuGet dependencies.
+  - `go`:   Self-contained Go module (`go.mod` + `<snake>.go` + `internal/`) with
+            native `int64`, `bool`, `string`, `[]T`, idiomatic multiple returns
+            for tuples, typed string enums, structs, and sum-type interfaces.
+  - `rs`:   Self-contained Cargo library crate (`Cargo.toml` + `src/lib.rs` +
+            `src/compiled.rs` + bundled `runtime/`) with native `i64`, `bool`,
+            `String`/`&str`, `Vec<T>`, tuples, `pub enum` / `pub struct`, plus
+            optional C-ABI `extern "C"` FFI + `<snake>.h` header for scalar and
+            scalar-tuple functions (ready for C/C++ linking).
+  - `cs`:   Self-contained .NET class library (`<Method>.csproj` + `<Method>.cs`
+            + `DafnyCompiled.cs`) with native `long`, `bool`, `string`, `T[]`,
+            ValueTuples, `enum`, `readonly record struct`, and `abstract record`
+            discriminated unions — zero NuGet dependencies.
+  - `java`: Self-contained Maven/Java 17+ library (`pom.xml` +
+            `src/main/java/witness/verified/<Method>.java` + relocated internal
+            package + bundled `dafny/` runtime) with native `long`, `boolean`,
+            `String`, `List<T>`, `record` tuple results, `enum`, `record`, and
+            Java 17 `sealed interface` algebraic types — zero external JARs.
 """
 
 from __future__ import annotations
@@ -71,6 +76,27 @@ def _pascal_case(name: str) -> str:
 def _snake_case(name: str) -> str:
     s = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
     return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s).lower()
+
+
+def _camel_case(name: str) -> str:
+    pascal = _pascal_case(name)
+    return pascal[:1].lower() + pascal[1:] if pascal else pascal
+
+
+_JAVA_KEYWORDS = frozenset({
+    "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char",
+    "class", "const", "continue", "default", "do", "double", "else", "enum",
+    "extends", "final", "finally", "float", "for", "goto", "if", "implements",
+    "import", "instanceof", "int", "interface", "long", "native", "new",
+    "package", "private", "protected", "public", "return", "short", "static",
+    "strictfp", "super", "switch", "synchronized", "this", "throw", "throws",
+    "transient", "try", "void", "volatile", "while", "var", "yield", "record",
+    "sealed", "permits", "non-sealed", "true", "false", "null",
+})
+
+
+def _java_ident(name: str) -> str:
+    return f"{name}_" if name in _JAVA_KEYWORDS else name
 
 
 # ===========================================================================
@@ -1098,4 +1124,406 @@ dafny_runtime = {{ path = "../_dafny_rust_runtime" }}
             types_path=header_path,
             artifact_dir=dest_dir,
             artifacts=artifacts,
+        )
+
+
+# ===========================================================================
+# 4. Java 17+ target (`--target java`)
+# ===========================================================================
+
+
+def _dafny_type_to_java(
+    dafny_type: str | None,
+    dt_names: set[str],
+    *,
+    boxed: bool = False,
+    tuple_record_name: str | None = None,
+) -> str:
+    if not dafny_type:
+        return "void"
+    t = dafny_type.strip()
+    tup = _parse_tuple_types(t)
+    if tup is not None:
+        if tuple_record_name:
+            return tuple_record_name
+        return "java.util.List<Object>"
+    if t in ("nat", "int"):
+        return "Long" if boxed else "long"
+    if t == "bool":
+        return "Boolean" if boxed else "boolean"
+    if t == "real":
+        return "Double" if boxed else "double"
+    if t == "string":
+        return "String"
+    if t.startswith("seq<") and t.endswith(">"):
+        inner = _dafny_type_to_java(t[4:-1], dt_names, boxed=True)
+        return f"java.util.List<{inner}>"
+    if t in dt_names:
+        return t
+    return "Object"
+
+
+def _java_dafny_type(dafny_type: str, dt_names: set[str], internal_pkg: str) -> str:
+    t = dafny_type.strip()
+    tup = _parse_tuple_types(t)
+    if tup is not None:
+        inner = ", ".join(_java_dafny_type(el, dt_names, internal_pkg) for el in tup)
+        return f"dafny.Tuple{len(tup)}<{inner}>"
+    if t in ("nat", "int"):
+        return "java.math.BigInteger"
+    if t == "bool":
+        return "java.lang.Boolean"
+    if t == "string":
+        return "dafny.DafnySequence<? extends dafny.CodePoint>"
+    if t.startswith("seq<") and t.endswith(">"):
+        return f"dafny.DafnySequence<? extends {_java_dafny_type(t[4:-1], dt_names, internal_pkg)}>"
+    if t in dt_names:
+        return f"{internal_pkg}.{t}"
+    return "java.lang.Object"
+
+
+def _java_type_descriptor(dafny_type: str, dt_names: set[str], internal_pkg: str) -> str:
+    t = dafny_type.strip()
+    tup = _parse_tuple_types(t)
+    if tup is not None:
+        inner = ", ".join(_java_type_descriptor(el, dt_names, internal_pkg) for el in tup)
+        return f"dafny.Tuple{len(tup)}._typeDescriptor({inner})"
+    if t in ("nat", "int"):
+        return "dafny.TypeDescriptor.BIG_INTEGER"
+    if t == "bool":
+        return "dafny.TypeDescriptor.BOOLEAN"
+    if t == "string":
+        return "dafny.DafnySequence._typeDescriptor(dafny.TypeDescriptor.UNICODE_CHAR)"
+    if t.startswith("seq<") and t.endswith(">"):
+        return f"dafny.DafnySequence._typeDescriptor({_java_type_descriptor(t[4:-1], dt_names, internal_pkg)})"
+    if t in dt_names:
+        return f"{internal_pkg}.{t}._typeDescriptor()"
+    return "dafny.TypeDescriptor.OBJECT"
+
+
+def _java_to_dafny_expr(var_expr: str, dafny_type: str, dt_map: dict[str, "DatatypeDef"], internal_pkg: str) -> str:
+    t = dafny_type.strip()
+    dt_names = set(dt_map)
+    tup = _parse_tuple_types(t)
+    if tup is not None:
+        args = ", ".join(_java_to_dafny_expr(f"{var_expr}.item{i}()", el, dt_map, internal_pkg) for i, el in enumerate(tup))
+        targs = ", ".join(_java_dafny_type(el, dt_names, internal_pkg) for el in tup)
+        return f"dafny.Tuple{len(tup)}.<{targs}>create({args})"
+    if t in ("nat", "int"):
+        return f"java.math.BigInteger.valueOf({var_expr})"
+    if t == "bool":
+        return var_expr
+    if t == "string":
+        return f"dafny.DafnySequence.asUnicodeString({var_expr})"
+    if t.startswith("seq<") and t.endswith(">"):
+        inner = t[4:-1].strip()
+        td = _java_type_descriptor(inner, dt_names, internal_pkg)
+        j_inner = _java_dafny_type(inner, dt_names, internal_pkg)
+        elem = _java_to_dafny_expr("x", inner, dt_map, internal_pkg)
+        return f"dafny.DafnySequence.<{j_inner}>fromList({td}, ({var_expr}).stream().<{j_inner}>map(x -> {elem}).toList())"
+    if t in dt_map:
+        return f"toDafny_{t}({var_expr})"
+    return var_expr
+
+
+def _java_from_dafny_expr(
+    var_expr: str,
+    dafny_type: str | None,
+    dt_map: dict[str, "DatatypeDef"],
+    internal_pkg: str,
+    *,
+    tuple_record_name: str | None = None,
+    cast_from_object: bool = False,
+) -> str:
+    if not dafny_type:
+        return ""
+    t = dafny_type.strip()
+    dt_names = set(dt_map)
+    tup = _parse_tuple_types(t)
+    if tup is not None:
+        args = ", ".join(
+            _java_from_dafny_expr(f"({var_expr}).dtor__{i}()", el, dt_map, internal_pkg, cast_from_object=True)
+            for i, el in enumerate(tup)
+        )
+        return f"new {tuple_record_name}({args})" if tuple_record_name else f"java.util.List.of({args})"
+
+    expr = f"(({_java_dafny_type(t, dt_names, internal_pkg)}) ({var_expr}))" if cast_from_object else var_expr
+    if t in ("nat", "int"):
+        return f"({expr}).longValueExact()"
+    if t == "bool":
+        return f"({expr}).booleanValue()" if cast_from_object else var_expr
+    if t == "string":
+        return f"({expr}).verbatimString()"
+    if t.startswith("seq<") and t.endswith(">"):
+        inner = t[4:-1].strip()
+        elem = _java_from_dafny_expr(f"({expr}).select(i)", inner, dt_map, internal_pkg)
+        return f"java.util.stream.IntStream.range(0, ({expr}).length()).mapToObj(i -> {elem}).toList()"
+    if t in dt_map:
+        return f"fromDafny_{t}({expr})"
+    return expr
+
+
+def _render_java_datatypes(datatypes: list["DatatypeDef"], internal_pkg: str) -> tuple[str, str]:
+    if not datatypes:
+        return "", ""
+    dt_map = {dt.name: dt for dt in datatypes}
+    dt_names = set(dt_map)
+    type_blocks: list[str] = []
+    helper_blocks: list[str] = []
+
+    for dt in datatypes:
+        fq_dt = f"{internal_pkg}.{dt.name}"
+        if dt.is_enum:
+            vals = ", ".join(v.name for v in dt.variants)
+            type_blocks.append(f"  public enum {dt.name} {{ {vals} }}")
+
+            to_cases = "\n".join(
+                f"      case {v.name} -> {fq_dt}.create_{v.name}();" for v in dt.variants
+            )
+            helper_blocks.append(
+                f"  private static {fq_dt} toDafny_{dt.name}({dt.name} value) {{\n"
+                f"    return switch (value) {{\n{to_cases}\n    }};\n"
+                f"  }}"
+            )
+            from_lines = [f"  private static {dt.name} fromDafny_{dt.name}({fq_dt} value) {{"]
+            for v in dt.variants:
+                from_lines.append(f"    if (value.is_{v.name}()) return {dt.name}.{v.name};")
+            from_lines.append(f'    throw new IllegalStateException("Unexpected Dafny {dt.name}: " + value);')
+            from_lines.append("  }")
+            helper_blocks.append("\n".join(from_lines))
+
+        elif dt.is_single_record:
+            v = dt.variants[0]
+            fields_sig = ", ".join(
+                f"{_dafny_type_to_java(ft, dt_names)} {_java_ident(_camel_case(fn))}" for fn, ft in v.fields
+            )
+            type_blocks.append(f"  public record {dt.name}({fields_sig}) {{}}")
+
+            ctor_args = ", ".join(
+                _java_to_dafny_expr(f"value.{_java_ident(_camel_case(fn))}()", ft, dt_map, internal_pkg)
+                for fn, ft in v.fields
+            )
+            helper_blocks.append(
+                f"  private static {fq_dt} toDafny_{dt.name}({dt.name} value) {{\n"
+                f"    return {fq_dt}.create_{v.name}({ctor_args});\n"
+                f"  }}"
+            )
+            out_args = ", ".join(
+                _java_from_dafny_expr(f"value.dtor_{fn}()", ft, dt_map, internal_pkg) for fn, ft in v.fields
+            )
+            helper_blocks.append(
+                f"  private static {dt.name} fromDafny_{dt.name}({fq_dt} value) {{\n"
+                f"    return new {dt.name}({out_args});\n"
+                f"  }}"
+            )
+        else:
+            permits = ", ".join(f"{dt.name}.{v.name}" for v in dt.variants)
+            iface_lines = [f"  public sealed interface {dt.name} permits {permits} {{"]
+            for v in dt.variants:
+                fields_sig = ", ".join(
+                    f"{_dafny_type_to_java(ft, dt_names)} {_java_ident(_camel_case(fn))}" for fn, ft in v.fields
+                )
+                iface_lines.append(f"    record {v.name}({fields_sig}) implements {dt.name} {{}}")
+            iface_lines.append("  }")
+            type_blocks.append("\n".join(iface_lines))
+
+            to_lines = [f"  private static {fq_dt} toDafny_{dt.name}({dt.name} value) {{"]
+            for v in dt.variants:
+                args = ", ".join(
+                    _java_to_dafny_expr(f"x.{_java_ident(_camel_case(fn))}()", ft, dt_map, internal_pkg)
+                    for fn, ft in v.fields
+                )
+                to_lines.append(f"    if (value instanceof {dt.name}.{v.name} x) return {fq_dt}.create_{v.name}({args});")
+            to_lines.append(f'    throw new IllegalArgumentException("Unexpected {dt.name}: " + value);')
+            to_lines.append("  }")
+            helper_blocks.append("\n".join(to_lines))
+
+            from_lines = [f"  private static {dt.name} fromDafny_{dt.name}({fq_dt} value) {{"]
+            for v in dt.variants:
+                out_args = ", ".join(
+                    _java_from_dafny_expr(f"value.dtor_{fn}()", ft, dt_map, internal_pkg) for fn, ft in v.fields
+                )
+                from_lines.append(f"    if (value.is_{v.name}()) return new {dt.name}.{v.name}({out_args});")
+            from_lines.append(f'    throw new IllegalStateException("Unexpected Dafny {dt.name}: " + value);')
+            from_lines.append("  }")
+            helper_blocks.append("\n".join(from_lines))
+
+    return "\n\n".join(type_blocks) + "\n\n", "\n\n".join(helper_blocks) + "\n\n"
+
+
+def _render_java_wrapper(
+    sig: "ExportedSignature",
+    *,
+    internal_pkg: str,
+    source_name: str,
+    source_sha256: str,
+    toolchain: str,
+) -> str:
+    dt_map = {dt.name: dt for dt in sig.datatypes}
+    dt_names = set(dt_map)
+    class_name = _pascal_case(sig.method_name)
+    java_method = _camel_case(sig.method_name)
+
+    ret_tup = _parse_tuple_types(sig.return_type) if sig.return_type else None
+    tuple_record_name = f"{class_name}Result" if ret_tup is not None else None
+    tuple_record_block = ""
+    if ret_tup is not None and tuple_record_name is not None:
+        t_fields = ", ".join(
+            f"{_dafny_type_to_java(el, dt_names)} item{i}" for i, el in enumerate(ret_tup)
+        )
+        tuple_record_block = f"  public record {tuple_record_name}({t_fields}) {{}}\n\n"
+
+    java_params = ", ".join(
+        f"{_dafny_type_to_java(dtype, dt_names)} {_java_ident(_camel_case(name))}"
+        for name, dtype in sig.params
+    )
+    java_ret = _dafny_type_to_java(sig.return_type, dt_names, tuple_record_name=tuple_record_name)
+    call_args = ", ".join(
+        _java_to_dafny_expr(_java_ident(_camel_case(name)), dtype, dt_map, internal_pkg)
+        for name, dtype in sig.params
+    )
+    type_block, helper_block = _render_java_datatypes(sig.datatypes, internal_pkg)
+
+    if sig.return_type:
+        raw_type = _java_dafny_type(sig.return_type, dt_names, internal_pkg)
+        conv = _java_from_dafny_expr(
+            "raw",
+            sig.return_type,
+            dt_map,
+            internal_pkg,
+            tuple_record_name=tuple_record_name,
+        )
+        # Note: Dafny emits raw `dafny.TupleN` for multi-return methods and typed
+        # `dafny.TupleN<...>` for explicit tuple returns; `@SuppressWarnings("unchecked")`
+        # lets both call sites assign cleanly to `raw_type`.
+        body = (
+            f"    {raw_type} raw = {internal_pkg}.__default.{sig.method_name}({call_args});\n"
+            f"    return {conv};"
+        )
+    else:
+        body = f"    {internal_pkg}.__default.{sig.method_name}({call_args});"
+
+    return f"""// Formally verified `{class_name}` exported by Witness.
+// Source:    {source_name} (sha256:{source_sha256[:16]})
+// Toolchain: {toolchain}
+
+package witness.verified;
+
+@SuppressWarnings({{"unchecked", "deprecation"}})
+public final class {class_name} {{
+  private {class_name}() {{}}
+
+{type_block}{tuple_record_block}{helper_block}  /** Execute the formally verified Dafny `{sig.method_name}` implementation. */
+  public static {java_ret} {java_method}({java_params}) {{
+{body}
+  }}
+}}
+"""
+
+
+def build_java_verified(
+    dfy_path: Path,
+    sig: "ExportedSignature",
+    *,
+    resolved_out: Path,
+    binary: Path | str,
+    source_sha: str,
+    toolchain: str,
+) -> "BuildResult":
+    from witness.build import BuildResult
+
+    internal_pkg = f"witness.verified.internal.{sig.python_name}"
+    class_name = _pascal_case(sig.method_name)
+
+    with tempfile.TemporaryDirectory(prefix="witness_build_java_") as tmp:
+        tmp_path = Path(tmp)
+        tmp_out = tmp_path / sig.python_name
+        cmd = [
+            str(binary),
+            "translate",
+            "java",
+            "--enforce-determinism",
+            "--include-runtime",
+            str(dfy_path),
+            "--output",
+            str(tmp_out),
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            err = (proc.stdout + "\n" + proc.stderr).strip()
+            return BuildResult(
+                success=False,
+                target="java",
+                method_name=sig.method_name,
+                out_dir=resolved_out,
+                error=f"Dafny Java verification/build failed (exit {proc.returncode}):\n{err}",
+            )
+
+        gen_root = tmp_path / f"{sig.python_name}-java"
+        dest_dir = resolved_out / f"{sig.python_name}_java"
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+
+        java_src_root = dest_dir / "src" / "main" / "java"
+        dafny_dest = java_src_root / "dafny"
+        internal_dest = java_src_root / "witness" / "verified" / "internal" / sig.python_name
+        dafny_dest.mkdir(parents=True, exist_ok=True)
+        internal_dest.mkdir(parents=True, exist_ok=True)
+
+        # Bundle generated `dafny/` runtime verbatim.
+        for item in (gen_root / "dafny").iterdir():
+            if item.is_file() and item.suffix == ".java":
+                shutil.copy2(item, dafny_dest / item.name)
+
+        # Relocate `_System` into `witness.verified.internal.<snake>` so multiple
+        # verified Java libraries can share one JVM classpath without colliding on `_System.__default`.
+        sys_dir = gen_root / "_System"
+        if sys_dir.exists():
+            for item in sys_dir.iterdir():
+                if item.is_file() and item.suffix == ".java":
+                    content = item.read_text()
+                    content = re.sub(r"^\s*package\s+_System;", f"package {internal_pkg};", content, flags=re.MULTILINE)
+                    content = content.replace("_System.", f"{internal_pkg}.")
+                    (internal_dest / item.name).write_text(content)
+
+        wrapper_path = java_src_root / "witness" / "verified" / f"{class_name}.java"
+        wrapper_path.parent.mkdir(parents=True, exist_ok=True)
+        wrapper_path.write_text(
+            _render_java_wrapper(
+                sig,
+                internal_pkg=internal_pkg,
+                source_name=dfy_path.name,
+                source_sha256=source_sha,
+                toolchain=toolchain,
+            )
+        )
+
+        pom_path = dest_dir / "pom.xml"
+        pom_path.write_text(
+            f"""<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.obsvra.witness</groupId>
+  <artifactId>witness-{sig.python_name.replace("_", "-")}</artifactId>
+  <version>0.1.0</version>
+  <packaging>jar</packaging>
+  <properties>
+    <maven.compiler.release>17</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+</project>
+"""
+        )
+
+        return BuildResult(
+            success=True,
+            target="java",
+            method_name=sig.method_name,
+            out_dir=resolved_out,
+            wrapper_path=wrapper_path,
+            types_path=pom_path,
+            artifact_dir=dest_dir,
+            artifacts=[wrapper_path, pom_path, java_src_root],
         )

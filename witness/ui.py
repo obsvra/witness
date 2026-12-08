@@ -31,7 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from witness.build import BuildResult, build_verified
+from witness.build import SUPPORTED_TARGETS, BuildResult, build_verified
 from witness.confirm import ConfirmationResult, Decision, _log_decision, render_finding
 from witness.converge import DEFAULT_MAX_ROUNDS, ConvergenceResult, converge_spec
 from witness.critique import Finding
@@ -104,6 +104,9 @@ def _format_import_snippet(res: BuildResult, repo_root: Path) -> str:
         return f'// Go module: {art}\n// import {snake.replace("_", "")} "witness/verified/{snake}"'
     if res.target == "cs":
         return f"// .NET library: {art}\nusing Witness.Verified;\n{res.method_name}Verified.{res.method_name}(...);"
+    if res.target == "java":
+        camel = _to_camel_case(res.method_name)
+        return f"// Java 17+ project: {art}\nimport witness.verified.{res.method_name};\n{res.method_name}.{camel}(...);"
     mod_name = res.wrapper_path.stem
     parent_name = res.out_dir.name
     return f"from {parent_name}.{mod_name} import {mod_name}"
@@ -411,7 +414,7 @@ class WitnessUIState:
         if raw_targets is None:
             build_targets = ["py"]
         else:
-            build_targets = [str(t) for t in raw_targets if str(t) in ("py", "ts", "js", "go", "cs", "rs")]
+            build_targets = [str(t) for t in raw_targets if str(t) in SUPPORTED_TARGETS]
         provider = payload.get("provider") or None
 
         session = InterviewSession(

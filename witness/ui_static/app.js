@@ -119,6 +119,7 @@ async function startInterview() {
   if ($("#opt-target-rs") && $("#opt-target-rs").checked) buildTargets.push("rs");
   if ($("#opt-target-go") && $("#opt-target-go").checked) buildTargets.push("go");
   if ($("#opt-target-cs") && $("#opt-target-cs").checked) buildTargets.push("cs");
+  if ($("#opt-target-java") && $("#opt-target-java").checked) buildTargets.push("java");
 
   const payload = {
     requirement,
@@ -751,6 +752,7 @@ function renderRepoDashboard(data) {
               <button type="button" class="btn btn-ghost btn-sm" data-build-dfy="${esc(fn.impl_path)}" data-target="rs">Rust</button>
               <button type="button" class="btn btn-ghost btn-sm" data-build-dfy="${esc(fn.impl_path)}" data-target="go">Go</button>
               <button type="button" class="btn btn-ghost btn-sm" data-build-dfy="${esc(fn.impl_path)}" data-target="cs">C#</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-build-dfy="${esc(fn.impl_path)}" data-target="java">Java</button>
             </div>
           </td>
         </tr>`;

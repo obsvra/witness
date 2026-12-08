@@ -146,7 +146,12 @@ def build_command(
     if res.wrapper_path is not None:
         print(f"VERIFIED & EXPORTED ({target}): {res.wrapper_path}")
         if res.types_path is not None:
-            label = "C-ABI Header (.h)" if res.types_path.suffix == ".h" else "Types (.d.ts)"
+            if res.types_path.suffix == ".h":
+                label = "C-ABI Header (.h)"
+            elif res.types_path.name == "pom.xml":
+                label = "Maven POM (pom.xml)"
+            else:
+                label = "Types (.d.ts)"
             print(f"  {label}: {res.types_path}")
         if target in ("js", "ts"):
             camel = res.method_name[:1].lower() + res.method_name[1:]
@@ -159,6 +164,8 @@ def build_command(
             print(f"  Go module: {res.artifact_dir}")
         elif target == "cs":
             print(f"  .NET library: {res.artifact_dir}")
+        elif target == "java":
+            print(f"  Java project: {res.artifact_dir}")
     else:
         print(f"VERIFIED & EXPORTED ({target}): {res.artifact_dir}")
     return 0
@@ -407,7 +414,7 @@ def main(argv: list[str] | None = None) -> int:
         "--build-target",
         choices=SUPPORTED_TARGETS,
         default=None,
-        help="Compile the verified proof into an importable host-language artifact (py, js, ts, go, cs, rs)",
+        help="Compile the verified proof into an importable host-language artifact (py, js, ts, go, cs, rs, java)",
     )
     draft_parser.add_argument(
         "--build-out",

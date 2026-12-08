@@ -45,6 +45,18 @@ def _resolve_node() -> str | None:
     )
 
 
+def _resolve_java_tools() -> tuple[str, str] | None:
+    javac = shutil.which("javac") or (
+        "/opt/homebrew/bin/javac" if Path("/opt/homebrew/bin/javac").exists() else None
+    )
+    java = shutil.which("java") or (
+        "/opt/homebrew/bin/java" if Path("/opt/homebrew/bin/java").exists() else None
+    )
+    if javac and java:
+        return javac, java
+    return None
+
+
 def _load_py_module(path: Path, mod_name: str):
     spec = importlib.util.spec_from_file_location(mod_name, path)
     assert spec is not None and spec.loader is not None
@@ -380,6 +392,136 @@ class TestTypeScriptExportLive(unittest.TestCase):
             bug_dfy = tmp_path / "buggy.dfy"
             bug_dfy.write_text(BUGGY_DFY)
             r_bug = build_verified(bug_dfy, target="ts", out_dir=out_dir)
+            self.assertFalse(r_bug.success)
+
+
+@unittest.skipUnless(
+    _resolve_dafny() is not None and _resolve_java_tools() is not None,
+    "Requires Dafny toolchain and javac/java",
+)
+class TestLiveJavaBuildTarget(unittest.TestCase):
+    def test_java_split_payment_adts_tuples_and_classpath_isolation(self) -> None:
+        tools = _resolve_java_tools()
+        assert tools is not None
+        javac_bin, java_bin = tools
+
+        with tempfile.TemporaryDirectory(prefix="witness_java_") as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "verified"
+
+            enum_dfy = tmp_path / "transition_order.dfy"
+            enum_dfy.write_text(ENUM_DFY)
+            rec_dfy = tmp_path / "swap_pair_seq.dfy"
+            rec_dfy.write_text(RECORD_SEQ_DFY)
+            sum_dfy = tmp_path / "safe_divide.dfy"
+            sum_dfy.write_text(TAGGED_SUM_DFY)
+            tup_dfy = tmp_path / "post_transaction.dfy"
+            tup_dfy.write_text(TUPLE_DFY)
+
+            r_split = build_verified(SPLIT_PAYMENT_DFY, target="java", out_dir=out_dir)
+            r_enum = build_verified(enum_dfy, target="java", out_dir=out_dir)
+            r_rec = build_verified(rec_dfy, target="java", out_dir=out_dir)
+            r_sum = build_verified(sum_dfy, target="java", out_dir=out_dir)
+            r_tup = build_verified(tup_dfy, target="java", out_dir=out_dir)
+
+            for r in (r_split, r_enum, r_rec, r_sum, r_tup):
+                self.assertTrue(r.success, msg=r.error)
+                assert r.wrapper_path is not None and r.types_path is not None and r.artifact_dir is not None
+                self.assertTrue(r.wrapper_path.exists())
+                self.assertTrue(r.types_path.exists())
+                self.assertEqual(r.types_path.name, "pom.xml")
+                src_root = r.artifact_dir / "src" / "main" / "java"
+                # Ensure `_System` was cleanly relocated into an isolated internal package.
+                self.assertFalse((src_root / "_System").exists())
+
+            assert r_split.artifact_dir is not None and r_tup.wrapper_path is not None
+            self.assertIn("public record PostTransactionResult(boolean item0, long item1)", r_tup.wrapper_path.read_text())
+
+            # Compile ALL 5 libraries together in one javac `--release 17` unit to prove
+            # both Java 17 compatibility and zero `_System.__default` classpath collision.
+            classes_dir = tmp_path / "classes"
+            classes_dir.mkdir()
+            harness_src = tmp_path / "Main.java"
+            harness_src.write_text(
+                """\
+import java.util.List;
+import witness.verified.*;
+
+public class Main {
+  public static void main(String[] args) {
+    assert SplitPayment.splitPayment(100, 3).equals(List.of(34L, 33L, 33L));
+    assert SplitPayment.splitPayment(2, 5).equals(List.of(1L, 1L, 0L, 0L, 0L));
+    assert SplitPayment.splitPayment(0, 4).equals(List.of(0L, 0L, 0L, 0L));
+
+    assert TransitionOrder.transitionOrder(TransitionOrder.OrderState.Pending, 100, 100)
+        == TransitionOrder.OrderState.Paid;
+    assert TransitionOrder.transitionOrder(TransitionOrder.OrderState.Pending, 50, 100)
+        == TransitionOrder.OrderState.Pending;
+    assert TransitionOrder.transitionOrder(TransitionOrder.OrderState.Cancelled, 999, 100)
+        == TransitionOrder.OrderState.Cancelled;
+
+    var swapped = SwapPairSeq.swapPairSeq(List.of(
+        new SwapPairSeq.Pair(1L, "alpha"),
+        new SwapPairSeq.Pair(2L, "beta")
+    ));
+    assert swapped.equals(List.of(
+        new SwapPairSeq.Pair(2L, "beta"),
+        new SwapPairSeq.Pair(1L, "alpha")
+    ));
+
+    assert SafeDivide.safeDivide(10, 3).equals(new SafeDivide.Outcome.Ok(3L));
+    assert SafeDivide.safeDivide(-7, 3).equals(new SafeDivide.Outcome.Ok(-3L));
+    assert SafeDivide.safeDivide(10, 0).equals(new SafeDivide.Outcome.Err(1L, "division by zero"));
+
+    assert PostTransaction.postTransaction(10, -35).equals(new PostTransaction.PostTransactionResult(true, -35L));
+    assert PostTransaction.postTransaction(10, -20).equals(new PostTransaction.PostTransactionResult(true, -10L));
+    assert PostTransaction.postTransaction(10, -50).equals(new PostTransaction.PostTransactionResult(false, 10L));
+
+    System.out.println("JAVA_OK");
+  }
+}
+"""
+            )
+
+            java_files: list[str] = [str(harness_src)]
+            # Include bundled `dafny/*.java` once (all 5 Maven projects bundle it identically).
+            dafny_rt = r_split.artifact_dir / "src" / "main" / "java" / "dafny"
+            java_files.extend(str(p) for p in sorted(dafny_rt.glob("*.java")))
+            for r in (r_split, r_enum, r_rec, r_sum, r_tup):
+                assert r.artifact_dir is not None
+                verified_pkg = r.artifact_dir / "src" / "main" / "java" / "witness" / "verified"
+                java_files.extend(str(p) for p in sorted(verified_pkg.rglob("*.java")))
+
+            comp = subprocess.run(
+                [javac_bin, "--release", "17", "-d", str(classes_dir), *java_files],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp.returncode, 0, msg=f"javac failed:\n{comp.stdout}\n{comp.stderr}")
+
+            run = subprocess.run(
+                [java_bin, "-ea", "-cp", str(classes_dir), "Main"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run.returncode, 0, msg=f"java failed:\n{run.stdout}\n{run.stderr}")
+            self.assertEqual(run.stdout.strip(), "JAVA_OK")
+
+    def test_java_refuses_cheating_and_unverified_proofs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="witness_java_sec_") as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "verified"
+
+            cheat_dfy = tmp_path / "cheat.dfy"
+            cheat_dfy.write_text(CHEATING_DFY)
+            r_cheat = build_verified(cheat_dfy, target="java", out_dir=out_dir)
+            self.assertFalse(r_cheat.success)
+            assert r_cheat.error is not None
+            self.assertIn("cheating", r_cheat.error.lower())
+
+            bug_dfy = tmp_path / "buggy.dfy"
+            bug_dfy.write_text(BUGGY_DFY)
+            r_bug = build_verified(bug_dfy, target="java", out_dir=out_dir)
             self.assertFalse(r_bug.success)
 
 
