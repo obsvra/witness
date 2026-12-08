@@ -1,18 +1,19 @@
-# Witness Verified JVM Bundle Specification (`format_version: "1"`)
+# Witness Verified Bundle & Provenance Specification (`format_version: "1"`)
 
-This specification defines an open, tool-neutral packaging format for distributing **formally verified JVM logic** alongside its machine-readable contracts, purity attestations, and cryptographic provenance.
+This specification defines an open, tool-neutral packaging and provenance standard for **formally verified software artifacts**:
 
-It builds directly on existing open standards — **Sigstore Bundle v0.3**, **in-toto Statement v1**, **DSSE**, **JSON Schema Draft 2020-12**, and **JVMS §4.4 ClassFile** — so any independent JVM consumer can verify and execute verified functions without proprietary SDKs, source-code compilation on the target host, or tool-specific lock-in.
+1. **Verified Managed Runtime Bundles** (`witness bundle --runtime jvm|dotnet`): unmodified Dafny-compiled bytecode (`code.jar` for JVM 17–25 or `code.dll` for .NET 8+) paired with a machine-readable contract manifest (`witness-manifest.json`), static purity attestations, a **Sigstore Bundle v0.3** cryptographic attestation (`bundle.sigstore.json`), and optional `triage.json`.
+2. **Universal Build Provenance Attestations** (`witness build --signing-key`): lightweight Sigstore v0.3 in-toto provenance attestations for all 7 `witness build` language targets (`py`, `js`, `ts`, `go`, `cs`, `rs`, `java`).
+
+It builds directly on existing open standards — **Sigstore Bundle v0.3**, **in-toto Statement v1**, **DSSE**, **JSON Schema Draft 2020-12**, **JVMS §4.4 ClassFile**, and **ECMA-335 PE/CLI Metadata** — so any independent host can verify provenance and execute verified code offline without proprietary SDKs or target-side compilers.
 
 ---
 
 ## 1. Overview & Host Archetypes
 
-A **Witness Verified JVM Bundle** decouples formal proof and compilation (Producer) from verification and execution (Consumer). Typical consumers include:
-
 - **Stateless services & rules engines** (pricing, underwriting, billing, policy/entitlement evaluation) requiring pinned, hot-swappable, cryptographically attested domain kernels.
-- **Data pipelines & stream/event processors** (Kafka/Flink/Spark workers, discrete-event simulators) that bind pure kernels dynamically from metadata without redeploying the host binary.
-- **Constrained / air-gapped JVM runtimes** (containers, desktop bundles, `jpackage` images shipping only a JRE with no `javac`) that must verify provenance and side-effect purity offline before loading untrusted bytecode.
+- **Data pipelines & stream/event processors** (Kafka/Flink/Spark, discrete-event simulators) that bind pure kernels dynamically from metadata without redeploying the host binary.
+- **Constrained / air-gapped runtimes** (containers, `jpackage` JRE images, single-file `.NET` deployments) that must verify provenance and side-effect purity offline before loading code inside an isolated loader (`URLClassLoader` on JVM, collectible `AssemblyLoadContext` on .NET).
 
 ---
 
@@ -20,142 +21,143 @@ A **Witness Verified JVM Bundle** decouples formal proof and compilation (Produc
 
 The key words **MUST**, **MUST NOT**, **SHOULD**, and **MAY** in this document are to be interpreted as described in RFC 2119.
 
-- **Producer**: Any tool that emits a bundle directory conforming to §3–§5 and the normative JSON Schemas.
-- **Consumer**: Any JVM host, CLI verifier, or loader that validates a bundle per §6 before executing code inside it.
-- **Proven Package**: Bytecode directly compiled from formally verified modules (under `witness/bundle/<snake_name>/` in the reference producer).
-- **Bundled Runtime**: Language runtime classes packaged inside `code.jar` and declared in `code_jar.bundled_runtime.package` (e.g., `dafny`).
+- **Producer**: Any tool emitting bundles or build attestations conforming to §3–§6 and the normative Draft 2020-12 JSON Schemas.
+- **Consumer**: Any host, CLI verifier, or runtime loader validating artifacts per §6 before executing code.
+- **Proven Package / Namespace**: Code compiled directly from formally verified modules (`witness.bundle.<snake_name>` on JVM; `Witness.Bundle.<PascalName>` on .NET).
+- **Bundled Runtime**: Compiler runtime support embedded alongside proven code (`dafny` package on JVM; `Dafny` / `_System` namespaces on .NET).
 
 ---
 
-## 3. Directory Layout & JAR Packaging
-
-A conformant bundle is a directory (or archive expanding to a directory) with the following layout:
+## 3. Bundle Directory Layouts & Determinism
 
 ```text
 <bundle-dir>/
-  code.jar                # Deterministic JAR (JVM 17+, --release 17) containing proven classes + runtime
-  witness-manifest.json   # Versioned JSON manifest validating against witness-manifest.v1.schema.json
-  bundle.sigstore.json    # Sigstore Bundle v0.3 JSON wrapping a DSSE Ed25519 envelope over an in-toto Statement v1
+  code.jar | code.dll     # Deterministic JVM 17+ JAR (--runtime jvm) or net8.0 DLL (--runtime dotnet)
+  witness-manifest.json   # Versioned JSON manifest validating against v1 JSON Schema
+  bundle.sigstore.json    # Sigstore Bundle v0.3 JSON (DSSE signature over an in-toto Statement v1)
   triage.json             # (Optional) Stage 0 unprovable/effectful handoff validating against triage.v1.schema.json
 ```
 
-Producer requirements for `code.jar`:
+Producer requirements:
 
-- Bytecode **MUST** target JVM 17 or later (`--release 17` or as recorded in `toolchain.java_release`) and execute cleanly on JDK 17–25.
-- Proven modules **MUST** be isolated into non-colliding packages (e.g., `witness.bundle.<snake_method_name>`) so multiple verified functions can coexist inside a single `code.jar`.
-- The bundled runtime (`package dafny;` in the reference producer) **MUST** be preserved unmodified rather than relocated/shaded, preserving 1:1 correspondence with compiler output. Consumers load each bundle inside an isolated `URLClassLoader` (parented to `ClassLoader.getPlatformClassLoader()`), preventing class-loader conflicts across bundles built with different runtime versions.
-- Archive entries **SHOULD** be sorted lexicographically with a fixed timestamp so clean rebuilds yield byte-identical SHA-256 digests (`code.jar` determinism).
+- **JVM (`--runtime jvm`, default)**: `code.jar` **MUST** target JVM 17+ (`--release 17`), isolate proven `_System` classes per input under `witness.bundle.<snake_method_name>`, preserve **`package dafny;` unmodified** inside the JAR, and sort ZIP entries with fixed timestamps for byte-identical SHA-256 rebuilds.
+- **.NET (`--runtime dotnet`)**: `code.dll` **MUST** target `net8.0` (`--runtime dotnet`), isolate proven `_module` code per input under `Witness.Bundle.<PascalMethodName>`, embed the Dafny C# runtime (`Dafny` / `_System` namespaces) once without modifying semantics, and compile deterministically (`<Deterministic>true</Deterministic>`, `<ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>`, `<DebugType>none</DebugType>`, `<PathMap>`).
+- **Isolation**: Consumers load bundles into an isolated loader (`URLClassLoader` parented to `ClassLoader.getPlatformClassLoader()` on JVM; isolated/collectible `AssemblyLoadContext` on .NET), avoiding class/assembly version collisions across multiple bundles.
 
 ---
 
-## 4. Manifest Format (`witness-manifest.json`)
+## 4. Manifest Formats (`witness-manifest.json`)
 
-- Normative Schema: [`schemas/witness-manifest.v1.schema.json`](../schemas/witness-manifest.v1.schema.json) (`https://witness.obsvra.com/schemas/witness-manifest.v1.schema.json`, JSON Schema Draft 2020-12).
-- Every conformant manifest **MUST** validate against that schema and contain `"format_version": "1"`.
+- **JVM Manifest Schema**: [`schemas/witness-manifest.v1.schema.json`](../schemas/witness-manifest.v1.schema.json) (`https://witness.obsvra.com/schemas/witness-manifest.v1.schema.json`)
+- **.NET Manifest Schema**: [`schemas/witness-dotnet-manifest.v1.schema.json`](../schemas/witness-dotnet-manifest.v1.schema.json) (`https://witness.obsvra.com/schemas/witness-dotnet-manifest.v1.schema.json`)
 
 ### 4.1 Top-Level Fields
 
-| Field | Type | Requirement | Description |
-|---|---|---|---|
-| `format_version` | `"1"` | **MUST** | Schema version discriminator. |
-| `bundle_name`, `bundle_version` | `string` | **MUST** | Logical identifier and semantic version of the bundle. |
-| `witness_version` | `string` | **MUST** | Producer version that generated the bundle. |
-| `toolchain` | `object` | **MUST** | `{"dafny", "z3", "toolchain_hash", "java_release"}`. |
-| `code_jar` | `object` | **MUST** | `{"filename": "code.jar", "sha256", "size_bytes", "dependencies": [], "bundled_runtime": {"package", "class_count"}}`. |
-| `exports` | `array<string>` | **MUST** | Explicit unique list of exported public function names (`["SplitPayment", ...]`), cleanly separating public entrypoints from internal runtime classes. |
-| `spec_hash` | `string` | **MUST** | SHA-256 hex digest covering all function specifications in the bundle. |
-| `proof_certificate_id` | `string` | **MUST** | SHA-256 binding `(spec_hash, impl_hash, toolchain_hash, code_jar_sha256)`. |
-| `triage_file` | `string \| null` | **MUST** | `"triage.json"` when included in the bundle, otherwise `null`. |
-| `attestations` | `object` | **MUST** | Bytecode scan attestations (`no_io`, `no_clock`, `no_threads`, `no_random`, `verified_by`, `scanned_classes`, `violations`). |
-| `datatypes` | `array` | **MUST** | Algebraic datatype descriptors (`name`, `kind` in `enum\|record\|tagged_sum`, `java_class`, `variants`). |
-| `functions` | `array` | **MUST** | One entry per exported function listed in `exports`. |
+| Field | Runtime | Description |
+|---|---|---|
+| `format_version` | Both | `"1"` (`const`). |
+| `runtime` | `.NET` (opt. JVM) | `"dotnet"` for `.NET` bundles (omitted or `"jvm"` for JVM). |
+| `bundle_name`, `bundle_version`, `witness_version` | Both | Logical bundle metadata and producer version. |
+| `toolchain` | Both | JVM: `{"dafny", "z3", "toolchain_hash", "java_release"}`. `.NET`: `{"dafny", "z3", "toolchain_hash", "dotnet_tfm"}`. |
+| `code_jar` / `code_dll` | JVM / `.NET` | Artifact filename, 64-hex `sha256`, `size_bytes`, `dependencies: []`, and `bundled_runtime` metadata. |
+| `exports` | Both | Explicit unique list of exported public function names, distinguishing public entrypoints from bundled runtime types. |
+| `spec_hash`, `proof_certificate_id` | Both | Specification digest and SHA-256 binding `(spec_hash, impl_hash, toolchain_hash, code_sha256)`. |
+| `triage_file` | Both | `"triage.json"` when present, otherwise `null`. |
+| `attestations` | Both | Purity scan verdict flags (`no_io`, `no_clock`, `no_threads`, `no_random`, `verified_by`, `scanned_classes` or `scanned_types`, `violations`). |
+| `datatypes` | Both | Algebraic datatype descriptors (`name`, `kind` in `enum\|record\|tagged_sum`, `java_class` or `clr_type`, `variants`). |
+| `functions` | Both | One entry per exported function listed in `exports`. |
 
-### 4.2 Function Entry Schema (`functions[]`)
+### 4.2 Function Entry Differences & Contract Checkers
 
-| Field | Description |
-|---|---|
-| `name`, `source_file` | Exported function name and source basename. |
-| `verdict` | Explicit per-function formal verdict (**MUST** equal `"VERIFIED"`). |
-| `purity` | `"pure"` (stateless deterministic function) or `"stateful"`. |
-| `invocation` | `{"kind": "static", "class": "witness.bundle.<snake>.__default", "method": "<MethodName>"}`. |
-| `numeric_semantics` | Exact numeric semantics assumed by the proof (`"BigInteger"`, `"IEEE_double"`, `"BigInteger+IEEE_double"`, `"long"`, or `"none"`). |
-| `parameters` | Ordered list of `{"name", "witness_type", "java_type", "range"}`, where `range` is `{"min": int\|null, "max": int\|null}` or `null`. |
-| `results` | Ordered list of return slots (`{"name", "witness_type", "java_type", "range"}`). Native multi-return declarations (e.g., `returns (accepted: bool, newBalance: int)`) emit semantic column names (`"accepted"`, `"newBalance"`). |
-| `return_shape` | `"void"`, `"single"`, or `"tuple"`. |
-| `java_return_type` | Exact JVM return type on `invocation.method` (e.g. `java.math.BigInteger`, `boolean`, `dafny.DafnySequence`, `dafny.Tuple2`). |
-| `contracts` | `pre_check_method` (e.g. `"prePostTransaction"`), `post_check_method` (`"postPostTransaction"`), plus `preconditions[]` and `postconditions[]` entries `{"text", "check_method"}` (`check_method` is a public static `boolean` method on `invocation.class`, or `null` if ghost-only). |
-| `spec_lock_status` | `"locked"` when backed by a locked specification artifact, otherwise `"inline"`. |
-| `locked_spec_hash` | 64-char SHA-256 hex digest of the locked spec when `"locked"`, otherwise `null`. |
-| `spec_hash`, `impl_hash` | Per-function 64-char SHA-256 digests of the specification and source implementation. |
-
-### 4.3 Runtime Contract Checkers (`pre*` / `post*`)
-
-- When a function takes top-level `nat` inputs, synthesized `pre*` / `post*` boolean checkers widen those parameters to `int` (`java.math.BigInteger`) and enforce `arg >= 0` explicitly so negative inputs from untyped hosts return `false` cleanly instead of misbehaving.
-- Even when a function uses named multi-returns (`return_shape: "tuple"` with semantic names in `results[]`), its `post<Method>` and `post<Method><i>` methods take `(parameters..., dafny.TupleN)` as their parameter signature so every `return_shape: "tuple"` function shares one uniform reflection call convention.
+- Each `functions[]` entry carries `verdict: "VERIFIED"`, `purity: "pure"`, `numeric_semantics`, `parameters[]`, `results[]`, `contracts`, `spec_lock_status` (`"locked" | "inline"`), `locked_spec_hash`, `spec_hash`, and `impl_hash`.
+- Type & invocation metadata match the runtime:
+  - **JVM**: `invocation.class` + `java_type` / `java_return_type`; `return_shape` is `"void"`, `"single"`, or `"tuple"` (`dafny.TupleN`), and `post<Method>` takes `(parameters..., dafny.TupleN)` even for named multi-returns (`results[]` keeps semantic names such as `accepted`, `newBalance`).
+  - **.NET**: `invocation.type` + `clr_type` / `clr_return_type` (`System.Numerics.BigInteger`, `System.Boolean`, `Dafny.ISequence`, etc.); native Dafny multi-return methods (`returns (accepted: bool, newBalance: int)`) map to CLR `out` parameters (`return_shape: "out_params"`, `clr_return_type: "System.Void"`), and `post<Method>` takes `(parameters..., out_results...)` flat so the consumer's `object[]` reflection array passes straight into `post<Method>` cleanly.
+- Synthesized `pre*` / `post*` boolean checkers widen top-level `nat` arguments to `int` (`BigInteger`) and explicitly guard `arg >= 0` so negative inputs from untyped hosts return `false`.
 
 ---
 
-## 5. Cryptographic Attestation (`bundle.sigstore.json`)
+## 5. Cryptographic Attestations & Build Provenance (`Sigstore v0.3`)
 
-Signed bundles **MUST** include `bundle.sigstore.json` conforming to **Sigstore Bundle v0.3**:
+Both bundle signatures (`bundle.sigstore.json`) and build provenance attestations (`witness build --signing-key`) use **Sigstore Bundle v0.3** (`mediaType: "application/vnd.dev.sigstore.bundle.v0.3+json"`), wrapping a DSSE envelope (`payloadType: "application/vnd.in-toto+json"`) over an **in-toto Statement v1** (`_type: "https://in-toto.io/Statement/v1"`):
 
-- Top-level `mediaType`: `"application/vnd.dev.sigstore.bundle.v0.3+json"`.
-- `dsseEnvelope.payloadType`: `"application/vnd.in-toto+json"`.
-- `dsseEnvelope.signatures[0].sig`: Base64-encoded Ed25519 signature computed over the standard **DSSEv1 Pre-Authentication Encoding (PAE)**:
-  `"DSSEv1 " + len(payloadType) + " " + payloadType + " " + len(payloadBytes) + " " + payloadBytes`.
-- `dsseEnvelope.payload`: Base64-encoded **in-toto Statement v1** (`_type: "https://in-toto.io/Statement/v1"`, `predicateType: "https://witness.obsvra.com/attestation/bundle/v1"`).
-- `subject[]` **MUST** include lowercase SHA-256 digests for `code.jar`, `witness-manifest.json`, and `triage.json` (whenever `triage.json` is present).
+- **Bundle attestation** (`predicateType: "https://witness.obsvra.com/attestation/bundle/v1"`): `subject[]` lists SHA-256 digests for `code.jar` (or `code.dll`), `witness-manifest.json`, and optional `triage.json`.
+- **Build provenance attestation** (`predicateType: "https://witness.obsvra.com/attestation/build/v1"`, schema [`schemas/witness-build-attestation.v1.schema.json`](../schemas/witness-build-attestation.v1.schema.json)): `subject[]` lists every regular file emitted by `witness build` (relative POSIX path -> SHA-256), and `predicate` pins `target`, `method_name`, `verdict: "VERIFIED"`, `spec_lock_status`, `locked_spec_hash`, `spec_hash`, `impl_hash`, `proof_certificate_id`, and `toolchain`.
+- **Supported Key Algorithms**:
+  - `ed25519` (default; native zero-dependency verification in JDK 17–25 stdlib and `cosign`).
+  - `ecdsa-p256` (NIST P-256 / SHA-256; native zero-dependency verification in **both** .NET 8+ BCL `ECDsa.ImportFromPem` and JDK 17+ stdlib and `cosign`).
 
 ---
 
 ## 6. Normative Consumer Verification Algorithm
 
-Before loading any class or invoking any method from `code.jar`, a conformant Consumer **MUST** perform the following steps in order, aborting on any failure:
+Before loading classes/assemblies or importing built outputs, a conformant Consumer **MUST** execute in order:
 
-1. **Verify cryptographic attestation**: Using the pinned Ed25519 public key (SPKI PEM), verify `dsseEnvelope.signatures[0].sig` over the `DSSEv1` PAE bytes of the decoded in-toto Statement (`bundle.sigstore.json`). Reject unsigned bundles in production unless a policy flag explicitly overrides trust.
-2. **Verify artifact digests**: Confirm `subject[]` in the in-toto Statement contains matching SHA-256 digests for the exact bytes read from `code.jar`, `witness-manifest.json`, and (if `triage_file != null`) `triage.json`. Confirm `manifest.code_jar.sha256` also equals the `code.jar` SHA-256.
-3. **Validate manifest & policy**: Confirm `format_version == "1"`, validate `witness-manifest.json` against `witness-manifest.v1.schema.json`, confirm every function in `exports` appears in `functions[]` with `verdict == "VERIFIED"`, and enforce locked-spec policy (`spec_lock_status == "locked"` and expected `locked_spec_hash`) if configured.
-4. **Verify purity claims**: Confirm `attestations.no_io`, `no_clock`, `no_threads`, `no_random` are all `true` and `attestations.violations` is empty. Security-sensitive consumers **SHOULD** independently run a constant-pool scan (§7) over `code.jar`.
-5. **Isolate class loading**: Load `code.jar` in a dedicated `URLClassLoader` parented to `ClassLoader.getPlatformClassLoader()` (never the host application class loader).
-6. **Enforce boundary contracts (optional / recommended)**: For untrusted host inputs, check `contracts.pre_check_method` (and/or declared parameter `range`) before invoking `invocation.method`, and check `contracts.post_check_method` if runtime self-checking is enabled.
+1. **Verify cryptographic attestation**: Compute `DSSEv1` PAE bytes over the decoded in-toto Statement JSON and verify `dsseEnvelope.signatures[0].sig` against the pinned SPKI public key (rejecting unsigned bundles unless explicitly overridden by local dev policy).
+2. **Verify artifact digests**: Confirm every `subject[]` entry in the in-toto Statement matches the exact SHA-256 bytes read from disk (`code.jar`/`code.dll`, `witness-manifest.json`, optional `triage.json`, or all `witness build` files), and confirm `manifest.code_jar.sha256` / `manifest.code_dll.sha256` matches.
+3. **Validate manifest & policy**: Validate against the runtime's v1 JSON Schema, require every export in `functions[]` to have `verdict == "VERIFIED"`, and enforce locked-spec policy (`spec_lock_status == "locked"`, matching `locked_spec_hash`) when enabled.
+4. **Verify purity claims**: Confirm `attestations.no_io`, `no_clock`, `no_threads`, `no_random` are `true` and `violations` is empty (and optionally re-run the binary constant-pool / ECMA-335 scan).
+5. **Isolate loading**: Load `code.jar` in a fresh `URLClassLoader` (parent `PlatformClassLoader`) or `code.dll` in an isolated `AssemblyLoadContext`.
+6. **Enforce boundary contracts**: Check `contracts.pre_check_method` / parameter bounds on untrusted inputs and optionally validate `contracts.post_check_method`.
 
-### Minimal Pure JDK 17–25 Reference Verification Snippet
+### Pure .NET 8+ Zero-NuGet Verification Snippet (`ecdsa-p256`)
+
+```csharp
+using System;
+using System.IO;
+using System.Reflection;
+using System.Runtime.Loader;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+byte[] statementBytes = Convert.FromBase64String(dssePayloadB64);
+byte[] pae = Encoding.UTF8.GetBytes(
+    $"DSSEv1 {Encoding.UTF8.GetByteCount(payloadType)} {payloadType} {statementBytes.Length} "
+).Concat(statementBytes).ToArray();
+
+using var ecdsa = ECDsa.Create();
+ecdsa.ImportFromPem(File.ReadAllText(pubPemPath));
+if (!ecdsa.VerifyData(pae, Convert.FromBase64String(dsseSigB64),
+    HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)) {
+  throw new CryptographicException("Invalid Witness Sigstore DSSE signature");
+}
+
+var alc = new AssemblyLoadContext("witness-bundle", isCollectible: true);
+using var stream = File.OpenRead(codeDllPath);
+Assembly asm = alc.LoadFromStream(stream);
+Type target = asm.GetType(invocationType, throwOnError: true)!;
+// Invoke static method & pre*/post* checkers cleanly via reflection...
+```
+
+### Pure JDK 17–25 Zero-Dependency Verification Snippet (`ed25519` / `ecdsa-p256`)
 
 ```java
-String paePrefix = "DSSEv1 " + payloadType.getBytes(UTF_8).length
-    + " " + payloadType + " " + payloadBytes.length + " ";
-byte[] pre = paePrefix.getBytes(UTF_8);
-byte[] pae = new byte[pre.length + payloadBytes.length];
-System.arraycopy(pre, 0, pae, 0, pre.length);
-System.arraycopy(payloadBytes, 0, pae, pre.length, payloadBytes.length);
-
-Signature sig = Signature.getInstance("Ed25519");
+String sigAlg = pinnedPublicKey.getAlgorithm().equals("EC") ? "SHA256withECDSA" : "Ed25519";
+Signature sig = Signature.getInstance(sigAlg);
 sig.initVerify(pinnedPublicKey);
 sig.update(pae);
 if (!sig.verify(Base64.getDecoder().decode(dsseSigB64))) {
-  throw new SecurityException("Invalid Sigstore DSSE Ed25519 signature");
+  throw new SecurityException("Invalid Witness Sigstore DSSE signature");
 }
 
 try (URLClassLoader loader = new URLClassLoader(
     new URL[]{codeJarPath.toUri().toURL()},
     ClassLoader.getPlatformClassLoader())) {
   Class<?> cls = Class.forName(invocationClass, true, loader);
-  // Look up invocation.method, contracts.pre_check_method, and contracts.post_check_method.
 }
 ```
 
 ---
 
-## 7. Bytecode Purity Profile
+## 7. Purity Profiles (JVMS §4.4 & ECMA-335 CLI Metadata)
 
-Prior to signing, producers parse the JVMS §4.4 constant pool of every `.class` entry in `code.jar`. Verification uses a **two-tier purity profile** reflecting the distinction between proven bytecode and compiler runtime support:
-
-- **All classes in `code.jar`** (both proven packages and `code_jar.bundled_runtime.package`) **MUST NOT** reference:
-  - File/network/process I/O: `java/io/File`, `java/io/RandomAccessFile`, `java/nio/file/*`, `java/nio/channels/*`, `java/net/*`, `javax/net/*`, `java/lang/Process`, `java/lang/ProcessBuilder`, `java/lang/Runtime`
-  - Clocks & environment: `java/time/{Clock,Instant,LocalDate,LocalTime,LocalDateTime,ZonedDateTime,OffsetDateTime}`, `java/util/{Date,Calendar,Timer}`, `System.currentTimeMillis`, `System.nanoTime`, `System.getenv`
-  - Concurrency: `java/lang/Thread`, `java/util/concurrent/*`
-  - Randomness & memory escape: `java/util/Random`, `java/security/SecureRandom`, `java/util/SplittableRandom`, `Math.random`, `UUID.randomUUID`, `sun/misc/Unsafe`, `jdk/internal/misc/Unsafe`
-- **Proven packages** (classes outside `code_jar.bundled_runtime.package`, e.g., `witness/bundle/*`) **ADDITIONALLY MUST NOT** reference `java/io/*`, `java/lang/reflect/*`, `System.out`, `System.err`, or `System.exit`. Standard compiler runtime helpers in `code_jar.bundled_runtime.package` (such as Dafny's `Helpers.toString`, generic `Array` allocation, or `Helpers.exit`) remain permitted inside the isolated runtime package alone so `code.jar` stays unmodified relative to the compiler output.
+- **JVM (`scan_jar_bytecode`)**: Two-tier JVMS constant-pool scan over every `.class` in `code.jar`:
+  - All classes **MUST NOT** reference file/socket/HTTP/process I/O, `java.time` clocks, `System.currentTimeMillis`/`nanoTime`/`getenv`, `Thread`/`java.util.concurrent`, `Random`/`SecureRandom`/`UUID.randomUUID`, or `Unsafe`.
+  - Proven classes (`witness/bundle/*`) **ADDITIONALLY MUST NOT** reference `java/io/*`, `java/lang/reflect/*`, `System.out`, `System.err`, or `System.exit`.
+- **.NET (`scan_dotnet_assembly`)**: Pure-Python ECMA-335 PE/CLI `#~` `TypeRef` / `MemberRef` metadata scan over `code.dll` plus proven C# source scan (`Witness.Bundle.*`):
+  - All types **MUST NOT** reference `System.IO.{File,FileStream,Directory,Path,StreamReader,StreamWriter}`, `System.Net.*`, `System.Diagnostics.Process*`, `System.DateTime*`, `System.TimeProvider`, `System.Diagnostics.Stopwatch`, `System.Threading.Timer`, `System.Timers.*`, `System.Environment.{GetEnvironmentVariable,GetEnvironmentVariables,TickCount,TickCount64}`, `System.Threading.{Thread,ThreadPool}`, `System.Threading.Tasks.{Task,Parallel}`, `System.Random`, `RandomNumberGenerator`, `System.Guid`, `DllImportAttribute`, `LibraryImportAttribute`, `Marshal`, `System.Reflection.Assembly`, `System.Reflection.Emit.*`, or `System.Activator`.
+  - Proven `Witness.Bundle.*` sources **ADDITIONALLY MUST NOT** reference `System.Console`, `System.Environment`, `System.IO`, `System.Net`, `System.Reflection`, or `unsafe`.
 
 ---
 
@@ -163,61 +165,52 @@ Prior to signing, producers parse the JVMS §4.4 constant pool of every `.class`
 
 - Normative Schema: [`schemas/triage.v1.schema.json`](../schemas/triage.v1.schema.json) (`https://witness.obsvra.com/schemas/triage.v1.schema.json`).
 
-When present, `triage.json` documents requirements outside the pure verifiable core (I/O, persistence, clocks, external calls) alongside `boundary_contract` notes. Consumers **MAY** surface these entries for integration test plans, runtime monitors, observability checks, or stochastic simulation studies.
+Documents requirements outside the pure verifiable core alongside `boundary_contract` notes for integration tests, runtime monitors, observability checks, or simulation models.
 
 ---
 
 ## 9. Versioning & Forward Compatibility
 
-- `format_version` is `"1"` for this specification.
-- Minor schema evolution within `"1"` is strictly **additive** (new optional fields only). Existing field semantics, hashes, and signature encodings **MUST NOT** change under `"1"`.
-- Conformant consumers **MUST** ignore unrecognized fields in `witness-manifest.json`, `bundle.sigstore.json`, and `triage.json`.
-- Breaking structural changes **MUST** increment `format_version` to `"2"` (with a corresponding schema URI).
+- Minor evolution within `format_version: "1"` is strictly **additive**. Conformant consumers **MUST** ignore unrecognized fields. Breaking structural changes **MUST** bump `format_version` to `"2"`.
 
 ---
 
-## 10. Conformance Test Checklist & Reference Producer
-
-### 10.1 Conformance Checklist for Third-Party Consumers
-
-An independent importer/loader implementation should verify at least these positive and negative cases:
-
-1. **Positive — Signature & Hashes**: Valid `bundle.sigstore.json` + matching SHA-256 subjects + valid `witness-manifest.json` against `v1` schema.
-2. **Positive — Scalar, Sequence & Named Tuple Invocation**: Reflectively invoke exported functions covering `java.math.BigInteger`, `dafny.DafnySequence`, and named `dafny.TupleN` returns via metadata alone, verifying `pre*` accepts valid inputs and `post*` returns `true` on returned results (including arbitrary-precision integers $> 2^{63}-1$).
-3. **Negative — 1-Bit Tamper**: Flipping a single byte in `code.jar`, `witness-manifest.json`, or `triage.json` **MUST** fail Step 1 or Step 2 before class loading.
-4. **Negative — Wrong Key**: Verifying with an untrusted public key **MUST** fail Step 1.
-5. **Negative — Corrupted Postcondition**: Passing a mutated result to `post<Method>` **MUST** return `false`.
-
-### 10.2 Reference Producer (`witness` CLI)
+## 10. Reference Producer & Conformance Verification Commands
 
 ```bash
-# 1. Generate an Ed25519 keypair (PKCS#8 private + X.509 SPKI public PEM)
-witness keygen --out-private signing.pem --out-public signing.pub.pem
+# 1. Generate signing keys (Ed25519 for JVM/cosign, ECDSA P-256 for zero-dependency .NET + JVM + cosign)
+witness keygen --algorithm ed25519 --out-private jvm.pem --out-public jvm.pub.pem
+witness keygen --algorithm ecdsa-p256 --out-private dotnet.pem --out-public dotnet.pub.pem
 
-# 2. Emit a signed, deterministically compiled JVM bundle
+# 2. Emit & verify a Verified JVM Bundle
 witness bundle src/split_payment.dfy src/apply_fee_cap.dfy src/post_transaction.dfy \
-  --out dist/bundles/payments \
-  --name payments-core \
-  --version 0.1.0 \
-  --signing-key signing.pem \
-  --require-locked-specs \
-  [--triage triage.json]
+  --runtime jvm --out dist/bundles/payments-jvm --name payments-core \
+  --signing-key jvm.pem --require-locked-specs [--triage triage.json]
+witness bundle-verify dist/bundles/payments-jvm --public-key jvm.pub.pem
 
-# 3. Verify via Witness reference verifier
-witness bundle-verify dist/bundles/payments --public-key signing.pub.pem
+# 3. Emit & verify a Verified .NET Bundle
+witness bundle src/split_payment.dfy src/apply_fee_cap.dfy src/post_transaction.dfy \
+  --runtime dotnet --out dist/bundles/payments-dotnet --name payments-core \
+  --signing-key dotnet.pem --require-locked-specs [--triage triage.json]
+witness bundle-verify dist/bundles/payments-dotnet --public-key dotnet.pub.pem
 
-# 4. Or verify offline via standard Sigstore `cosign` (CI-tested in this repository)
-cosign verify-blob-attestation dist/bundles/payments/code.jar \
-  --bundle dist/bundles/payments/bundle.sigstore.json \
-  --key signing.pub.pem \
-  --new-bundle-format \
-  --insecure-ignore-tlog \
+# 4. Emit & verify a Build Provenance Attestation for any witness build target
+witness build src/post_transaction.dfy --target py --out dist/verified --signing-key jvm.pem
+witness attest-verify dist/verified/post_transaction.py.sigstore.json --public-key jvm.pub.pem
+
+# 5. Offline Sigstore `cosign` verification (CI-tested for all three above)
+cosign verify-blob-attestation dist/bundles/payments-jvm/code.jar \
+  --bundle dist/bundles/payments-jvm/bundle.sigstore.json \
+  --key jvm.pub.pem --new-bundle-format --insecure-ignore-tlog \
   --type https://witness.obsvra.com/attestation/bundle/v1
 
-cosign verify-blob-attestation dist/bundles/payments/witness-manifest.json \
-  --bundle dist/bundles/payments/bundle.sigstore.json \
-  --key signing.pub.pem \
-  --new-bundle-format \
-  --insecure-ignore-tlog \
+cosign verify-blob-attestation dist/bundles/payments-dotnet/code.dll \
+  --bundle dist/bundles/payments-dotnet/bundle.sigstore.json \
+  --key dotnet.pub.pem --new-bundle-format --insecure-ignore-tlog \
   --type https://witness.obsvra.com/attestation/bundle/v1
+
+cosign verify-blob-attestation dist/verified/post_transaction.py \
+  --bundle dist/verified/post_transaction.py.sigstore.json \
+  --key jvm.pub.pem --new-bundle-format --insecure-ignore-tlog \
+  --type https://witness.obsvra.com/attestation/build/v1
 ```

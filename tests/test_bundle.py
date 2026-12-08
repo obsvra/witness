@@ -30,6 +30,27 @@ except ImportError:  # pragma: no cover - optional dev dependency; stdlib valida
     _jsonschema = None
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+_DOTNET_MANIFEST_SCHEMA_PATH = _REPO_ROOT / "schemas" / "witness-dotnet-manifest.v1.schema.json"
+_BUILD_ATTESTATION_SCHEMA_PATH = _REPO_ROOT / "schemas" / "witness-build-attestation.v1.schema.json"
+
+
+def _resolve_dotnet_bin() -> str | None:
+    cand = shutil.which("dotnet")
+    if cand:
+        return cand
+    for fallback in ("/opt/homebrew/bin/dotnet", "/usr/local/share/dotnet/dotnet", "/usr/bin/dotnet"):
+        if Path(fallback).exists():
+            return fallback
+    return None
+
+
+def _detect_consumer_dotnet_tfm(dotnet_bin: str) -> str:
+    proc = subprocess.run([dotnet_bin, "--version"], capture_output=True, text=True)
+    if proc.returncode == 0:
+        major = proc.stdout.strip().split(".")[0]
+        if major.isdigit():
+            return f"net{major}.0"
+    return "net8.0"
 _MANIFEST_SCHEMA_PATH = _REPO_ROOT / "schemas" / "witness-manifest.v1.schema.json"
 _TRIAGE_SCHEMA_PATH = _REPO_ROOT / "schemas" / "triage.v1.schema.json"
 
@@ -163,15 +184,22 @@ method PostTransaction(balanceCents: int, transactionCents: int) returns (accept
   }
 }
 """
+from witness.build import build_verified
 from witness.bundle import (
     BUNDLE_FORMAT_VERSION,
     DSSE_PAYLOAD_TYPE,
     IN_TOTO_STATEMENT_TYPE,
     SIGSTORE_BUNDLE_MEDIA_TYPE,
+    WITNESS_BUILD_PREDICATE_TYPE,
     WITNESS_PREDICATE_TYPE,
+    _resolve_dotnet_bin as _bundle_resolve_dotnet,
+    build_dotnet_bundle,
     build_jvm_bundle,
     generate_signing_keypair,
+    scan_dotnet_assembly,
     scan_jar_bytecode,
+    verify_build_attestation,
+    verify_bundle,
     verify_jvm_bundle,
 )
 from witness.triage import CoreComponent, ShellBoundary, TriageResult, triage_result_to_dict
@@ -586,6 +614,274 @@ public class ConsumerCheck {
             bug_dfy.write_text(BUGGY_DFY)
             r_bug = build_jvm_bundle([bug_dfy], out_dir=tmp_path / "b2", allow_unsigned=True)
             self.assertFalse(r_bug.success)
+
+
+@unittest.skipUnless(
+    _resolve_dafny() is not None and _resolve_dotnet_bin() is not None,
+    "Requires Dafny toolchain and .NET SDK",
+)
+class TestLiveDotnetBundleEndToEnd(unittest.TestCase):
+    def test_ecma335_scanner_catches_forbidden_clr_refs(self) -> None:
+        dotnet_bin = _resolve_dotnet_bin()
+        assert dotnet_bin is not None
+        with tempfile.TemporaryDirectory(prefix="witness_clr_scan_") as tmp:
+            tmp_path = Path(tmp)
+            cases = [
+                ("System.IO.File.Exists(\"x\");", "no_io"),
+                ("_ = System.DateTime.UtcNow;", "no_clock"),
+                ("_ = new System.Threading.Thread(() => {});", "no_threads"),
+                ("_ = new System.Random().Next();", "no_random"),
+            ]
+            for idx, (stmt, expected_flag) in enumerate(cases):
+                pdir = tmp_path / f"case_{idx}"
+                pdir.mkdir()
+                (pdir / "Bad.csproj").write_text(
+                    "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>"
+                    "<TargetFramework>net8.0</TargetFramework><OutputType>Library</OutputType>"
+                    "<AssemblyName>bad</AssemblyName></PropertyGroup></Project>"
+                )
+                (pdir / "Bad.cs").write_text(
+                    f"public static class Bad {{ public static void Run() {{ {stmt} }} }}"
+                )
+                out_d = pdir / "out"
+                b = subprocess.run(
+                    [dotnet_bin, "build", str(pdir / "Bad.csproj"), "-c", "Release", "-o", str(out_d)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(b.returncode, 0, msg=b.stdout + b.stderr)
+                res = scan_dotnet_assembly(out_d / "bad.dll")
+                self.assertFalse(res[expected_flag], msg=f"Failed to flag {stmt}: {res}")
+                self.assertTrue(res["violations"])
+
+    def test_signed_dotnet_bundle_determinism_tamper_and_pure_clr_loader(self) -> None:
+        dotnet_bin = _resolve_dotnet_bin()
+        assert dotnet_bin is not None
+        consumer_tfm = _detect_consumer_dotnet_tfm(dotnet_bin)
+
+        with tempfile.TemporaryDirectory(prefix="witness_dotnet_bundle_") as tmp:
+            tmp_path = Path(tmp)
+            pt_dfy = tmp_path / "post_transaction.dfy"
+            pt_dfy.write_text(NAMED_POST_TRANSACTION_DFY)
+            priv_pem = tmp_path / "ec.pem"
+            pub_pem = tmp_path / "ec.pub.pem"
+            generate_signing_keypair(priv_pem, pub_pem, algorithm="ecdsa-p256")
+
+            triage_json = tmp_path / "triage.json"
+            triage_json.write_text(
+                json.dumps(
+                    {
+                        "format_version": "1",
+                        "original_requirement": "Split payments and post transactions",
+                        "verifiable_core": [],
+                        "unprovable_requirements": [
+                            {
+                                "name": "LedgerDB",
+                                "summary": "Persist ledger rows",
+                                "boundary_contract": "Commits only when accepted == true",
+                                "rationale": "Database I/O",
+                            }
+                        ],
+                    }
+                )
+            )
+
+            inputs = [SPLIT_PAYMENT_DFY, pt_dfy]
+            b1 = tmp_path / "dotnet_b1"
+            r1 = build_dotnet_bundle(
+                inputs,
+                out_dir=b1,
+                bundle_name="payments-dotnet",
+                bundle_version="0.1.0",
+                signing_key=priv_pem,
+                triage_path=triage_json,
+            )
+            self.assertTrue(r1.success, msg=r1.error)
+            self.assertEqual(r1.runtime, "dotnet")
+            assert r1.code_artifact_path and r1.manifest_path and r1.sig_path and r1.triage_path
+
+            # Second independent build yields byte-identical code.dll SHA-256.
+            b2 = tmp_path / "dotnet_b2"
+            r2 = build_dotnet_bundle(
+                inputs,
+                out_dir=b2,
+                bundle_name="payments-dotnet",
+                bundle_version="0.1.0",
+                signing_key=priv_pem,
+            )
+            self.assertTrue(r2.success, msg=r2.error)
+            self.assertEqual(r1.code_artifact_sha256, r2.code_artifact_sha256)
+
+            ver = verify_bundle(b1, public_key=pub_pem)
+            self.assertTrue(ver.valid, msg=ver.errors)
+            assert ver.manifest is not None
+            dn_schema = json.loads(_DOTNET_MANIFEST_SCHEMA_PATH.read_text())
+            _assert_valid_schema_doc(ver.manifest, dn_schema)
+
+            by_name = {fn["name"]: fn for fn in ver.manifest["functions"]}
+            pt = by_name["PostTransaction"]
+            self.assertEqual(pt["return_shape"], "out_params")
+            self.assertEqual(pt["clr_return_type"], "System.Void")
+            self.assertEqual([r["name"] for r in pt["results"]], ["accepted", "newBalance"])
+
+            # Pure zero-NuGet .NET host: verify Sigstore v0.3 ECDSA P-256 DSSE + load code.dll via AssemblyLoadContext
+            cdir = tmp_path / "consumer_cs"
+            cdir.mkdir()
+            (cdir / "ConsumerCheck.csproj").write_text(
+                f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>{consumer_tfm}</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+</Project>
+"""
+            )
+            (cdir / "Program.cs").write_text(
+                """using System;
+using System.IO;
+using System.Linq;
+using System.Numerics;
+using System.Reflection;
+using System.Runtime.Loader;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+string bundleDir = args[0];
+string pubPemPath = args[1];
+
+byte[] dllBytes = File.ReadAllBytes(Path.Combine(bundleDir, "code.dll"));
+byte[] manifestBytes = File.ReadAllBytes(Path.Combine(bundleDir, "witness-manifest.json"));
+using JsonDocument sigDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(bundleDir, "bundle.sigstore.json")));
+var env = sigDoc.RootElement.GetProperty("dsseEnvelope");
+string payloadType = env.GetProperty("payloadType").GetString()!;
+byte[] statementBytes = Convert.FromBase64String(env.GetProperty("payload").GetString()!);
+byte[] sigBytes = Convert.FromBase64String(env.GetProperty("signatures")[0].GetProperty("sig").GetString()!);
+
+string dllSha = Convert.ToHexString(SHA256.HashData(dllBytes)).ToLowerInvariant();
+string mfSha = Convert.ToHexString(SHA256.HashData(manifestBytes)).ToLowerInvariant();
+using JsonDocument stmtDoc = JsonDocument.Parse(statementBytes);
+var subjects = stmtDoc.RootElement.GetProperty("subject").EnumerateArray()
+    .ToDictionary(s => s.GetProperty("name").GetString()!, s => s.GetProperty("digest").GetProperty("sha256").GetString()!);
+if (subjects["code.dll"] != dllSha || subjects["witness-manifest.json"] != mfSha)
+  throw new Exception("in-toto subject digest mismatch");
+
+byte[] prefix = Encoding.UTF8.GetBytes($"DSSEv1 {Encoding.UTF8.GetByteCount(payloadType)} {payloadType} {statementBytes.Length} ");
+byte[] pae = new byte[prefix.Length + statementBytes.Length];
+Buffer.BlockCopy(prefix, 0, pae, 0, prefix.Length);
+Buffer.BlockCopy(statementBytes, 0, pae, prefix.Length, statementBytes.Length);
+
+using var ecdsa = ECDsa.Create();
+ecdsa.ImportFromPem(File.ReadAllText(pubPemPath));
+if (!ecdsa.VerifyData(pae, sigBytes, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence))
+  throw new Exception("ECDSA P-256 DSSE signature verification failed");
+
+var alc = new AssemblyLoadContext("witness-test", isCollectible: true);
+using var dllStream = new MemoryStream(dllBytes);
+Assembly asm = alc.LoadFromStream(dllStream);
+
+Type spType = asm.GetType("Witness.Bundle.SplitPayment.__default", throwOnError: true)!;
+object shares = spType.GetMethod("SplitPayment")!.Invoke(null, new object[] { new BigInteger(100), new BigInteger(3) })!;
+if (!(bool)spType.GetMethod("postSplitPayment")!.Invoke(null, new object[] { new BigInteger(100), new BigInteger(3), shares })!)
+  throw new Exception("postSplitPayment failed");
+
+Type ptType = asm.GetType("Witness.Bundle.PostTransaction.__default", throwOnError: true)!;
+if (!(bool)ptType.GetMethod("prePostTransaction")!.Invoke(null, new object[] { new BigInteger(-500), new BigInteger(2000) })!)
+  throw new Exception("prePostTransaction failed");
+object?[] ptArgs = new object?[] { new BigInteger(-500), new BigInteger(2000), null, null };
+ptType.GetMethod("PostTransaction")!.Invoke(null, ptArgs);
+if (!(bool)ptArgs[2]! || (BigInteger)ptArgs[3]! != new BigInteger(1500))
+  throw new Exception($"Unexpected PostTransaction result: {ptArgs[2]}, {ptArgs[3]}");
+if (!(bool)ptType.GetMethod("postPostTransaction")!.Invoke(null, new object?[] { new BigInteger(-500), new BigInteger(2000), ptArgs[2], ptArgs[3] })!)
+  throw new Exception("postPostTransaction failed on valid result");
+if ((bool)ptType.GetMethod("postPostTransaction")!.Invoke(null, new object?[] { new BigInteger(-500), new BigInteger(2000), true, new BigInteger(9999) })!)
+  throw new Exception("postPostTransaction accepted corrupted result");
+
+Console.WriteLine("BUNDLE_DOTNET_OK");
+"""
+            )
+            run = subprocess.run(
+                [dotnet_bin, "run", "--project", str(cdir / "ConsumerCheck.csproj"), "--", str(b1), str(pub_pem)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run.returncode, 0, msg=run.stdout + run.stderr)
+            self.assertEqual(run.stdout.strip().splitlines()[-1], "BUNDLE_DOTNET_OK")
+
+            # Tamper detection on witness-manifest.json and wrong key rejection:
+            orig = r1.manifest_path.read_text()
+            r1.manifest_path.write_text(orig.replace("payments-dotnet", "evil-dotnet"))
+            self.assertFalse(verify_bundle(b1, public_key=pub_pem).valid)
+            r1.manifest_path.write_text(orig)
+
+            priv_other = tmp_path / "other_ec.pem"
+            pub_other = tmp_path / "other_ec.pub.pem"
+            generate_signing_keypair(priv_other, pub_other, algorithm="ecdsa-p256")
+            self.assertFalse(verify_bundle(b1, public_key=pub_other).valid)
+
+
+@unittest.skipUnless(_resolve_dafny() is not None, "Requires Dafny toolchain")
+class TestBuildProvenanceAttestation(unittest.TestCase):
+    def test_build_verified_signing_and_attest_verify_for_py_and_java(self) -> None:
+        tools = _resolve_java_tools()
+        att_schema = json.loads(_BUILD_ATTESTATION_SCHEMA_PATH.read_text())
+
+        with tempfile.TemporaryDirectory(prefix="witness_build_att_") as tmp:
+            tmp_path = Path(tmp)
+            pt_dfy = tmp_path / "post_transaction.dfy"
+            pt_dfy.write_text(NAMED_POST_TRANSACTION_DFY)
+
+            priv_ed = tmp_path / "ed.pem"
+            pub_ed = tmp_path / "ed.pub.pem"
+            generate_signing_keypair(priv_ed, pub_ed, algorithm="ed25519")
+
+            out_py = tmp_path / "out_py"
+            r_py = build_verified(
+                pt_dfy,
+                target="py",
+                out_dir=out_py,
+                dafny_bin=_resolve_dafny(),
+                signing_key=priv_ed,
+            )
+            self.assertTrue(r_py.success, msg=r_py.error)
+            assert r_py.attestation_path is not None and r_py.wrapper_path is not None
+            self.assertTrue(r_py.attestation_path.exists())
+
+            ver_py = verify_build_attestation(r_py.attestation_path, public_key=pub_ed)
+            self.assertTrue(ver_py.valid, msg=ver_py.errors)
+            assert ver_py.manifest is not None
+            _assert_valid_schema_doc(ver_py.manifest, att_schema)
+
+            # Tampering with emitted artifact breaks attestation verification.
+            orig_py = r_py.wrapper_path.read_text()
+            r_py.wrapper_path.write_text(orig_py + "\n# tampered\n")
+            self.assertFalse(verify_build_attestation(r_py.attestation_path, public_key=pub_ed).valid)
+            r_py.wrapper_path.write_text(orig_py)
+
+            # Wrong public key must fail.
+            priv_2 = tmp_path / "ed2.pem"
+            pub_2 = tmp_path / "ed2.pub.pem"
+            generate_signing_keypair(priv_2, pub_2, algorithm="ed25519")
+            self.assertFalse(verify_build_attestation(r_py.attestation_path, public_key=pub_2).valid)
+
+            if tools is not None:
+                priv_ec = tmp_path / "ec.pem"
+                pub_ec = tmp_path / "ec.pub.pem"
+                generate_signing_keypair(priv_ec, pub_ec, algorithm="ecdsa-p256")
+                out_java = tmp_path / "out_java"
+                r_java = build_verified(
+                    pt_dfy,
+                    target="java",
+                    out_dir=out_java,
+                    dafny_bin=_resolve_dafny(),
+                    signing_key=priv_ec,
+                )
+                self.assertTrue(r_java.success, msg=r_java.error)
+                assert r_java.attestation_path is not None
+                ver_java = verify_build_attestation(r_java.attestation_path, public_key=pub_ec)
+                self.assertTrue(ver_java.valid, msg=ver_java.errors)
+                assert ver_java.manifest is not None
+                _assert_valid_schema_doc(ver_java.manifest, att_schema)
 
 
 if __name__ == "__main__":

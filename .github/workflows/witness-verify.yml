@@ -22,6 +22,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
       - name: Install Witness
         run: pip install -e .
 
@@ -34,14 +39,18 @@ jobs:
       - name: Run unit & integration tests
         run: python3 -m unittest discover -s tests -v
 
-      - name: Verify signed JVM bundle with cosign
+      - name: Verify signed JVM & .NET bundles + build provenance with cosign
         run: |
-          mkdir -p /tmp/ci-bundle-keys /tmp/ci-bundle
-          witness keygen --out-private /tmp/ci-bundle-keys/ci.pem --out-public /tmp/ci-bundle-keys/ci.pub.pem
+          mkdir -p /tmp/ci-bundle-keys /tmp/ci-bundle /tmp/ci-dotnet-bundle /tmp/ci-build-py
+          witness keygen --algorithm ed25519 --out-private /tmp/ci-bundle-keys/ci.pem --out-public /tmp/ci-bundle-keys/ci.pub.pem
+          witness keygen --algorithm ecdsa-p256 --out-private /tmp/ci-bundle-keys/ec.pem --out-public /tmp/ci-bundle-keys/ec.pub.pem
+
           witness bundle src/split_payment.dfy src/apply_fee_cap.dfy src/post_transaction.dfy \
+            --runtime jvm \
             --out /tmp/ci-bundle \
-            --name witness-ci-sample \
-            --signing-key /tmp/ci-bundle-keys/ci.pem
+            --name witness-ci-jvm \
+            --signing-key /tmp/ci-bundle-keys/ci.pem \
+            --require-locked-specs
           witness bundle-verify /tmp/ci-bundle --public-key /tmp/ci-bundle-keys/ci.pub.pem
           cosign verify-blob-attestation /tmp/ci-bundle/code.jar \
             --bundle /tmp/ci-bundle/bundle.sigstore.json \
@@ -55,6 +64,35 @@ jobs:
             --new-bundle-format \
             --insecure-ignore-tlog \
             --type https://witness.obsvra.com/attestation/bundle/v1
+
+          witness bundle src/split_payment.dfy src/apply_fee_cap.dfy src/post_transaction.dfy \
+            --runtime dotnet \
+            --out /tmp/ci-dotnet-bundle \
+            --name witness-ci-dotnet \
+            --signing-key /tmp/ci-bundle-keys/ec.pem \
+            --require-locked-specs
+          witness bundle-verify /tmp/ci-dotnet-bundle --public-key /tmp/ci-bundle-keys/ec.pub.pem
+          cosign verify-blob-attestation /tmp/ci-dotnet-bundle/code.dll \
+            --bundle /tmp/ci-dotnet-bundle/bundle.sigstore.json \
+            --key /tmp/ci-bundle-keys/ec.pub.pem \
+            --new-bundle-format \
+            --insecure-ignore-tlog \
+            --type https://witness.obsvra.com/attestation/bundle/v1
+          cosign verify-blob-attestation /tmp/ci-dotnet-bundle/witness-manifest.json \
+            --bundle /tmp/ci-dotnet-bundle/bundle.sigstore.json \
+            --key /tmp/ci-bundle-keys/ec.pub.pem \
+            --new-bundle-format \
+            --insecure-ignore-tlog \
+            --type https://witness.obsvra.com/attestation/bundle/v1
+
+          witness build src/post_transaction.dfy --target py --out /tmp/ci-build-py --signing-key /tmp/ci-bundle-keys/ci.pem
+          witness attest-verify /tmp/ci-build-py/post_transaction.py.sigstore.json --public-key /tmp/ci-bundle-keys/ci.pub.pem
+          cosign verify-blob-attestation /tmp/ci-build-py/post_transaction.py \
+            --bundle /tmp/ci-build-py/post_transaction.py.sigstore.json \
+            --key /tmp/ci-bundle-keys/ci.pub.pem \
+            --new-bundle-format \
+            --insecure-ignore-tlog \
+            --type https://witness.obsvra.com/attestation/build/v1
 
       - name: Run incremental verification gate
         run: |

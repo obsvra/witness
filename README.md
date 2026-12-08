@@ -115,8 +115,8 @@ PostTransactionResult r = witness_post_transaction(1000, -2001); // r.item_0 == 
 | `witness draft "<requirement>"` | **Stages 1–6:** Closed-loop draft, soundness gates, concrete/Z3 symbolic critique (`--critique-mode hybrid`), interactive confirmation/redraft, spec lock, proof synthesis, optional `--two-step`, `--export-tests`, `--build-target`. |
 | `witness verify <file.dfy> [--spec specs/<Name>.locked.json]` | Verifies with a content-addressed cache and disambiguates failures into `REFUTED` (concrete counterexample, exit `1`) vs. `UNKNOWN` (prover gap, exit `2`). |
 | `witness verify --all [--manifest witness.toml] [--format text\|markdown\|json]` | **Incremental repo/CI gate:** verifies all functions in topological order with `depgraph` transitive invalidation; unchanged functions hit cache in `0.00s` with zero LLM calls. |
-| `witness build <file.dfy> --target py\|js\|ts\|go\|cs\|rs\|java` | Anti-cheat check + full proof verification + idiomatic host-language package export. |
-| `witness bundle <files...> --out <dir> --signing-key <pem>` | Emits a **Verified JVM Bundle v1** (`code.jar` + `witness-manifest.json` + Sigstore v0.3 `bundle.sigstore.json` + optional `triage.json`), `cosign`-verifiable with bytecode purity attestations and `pre*`/`post*` checkers — see [`docs/BUNDLE_FORMAT.md`](docs/BUNDLE_FORMAT.md). |
+| `witness build <file.dfy> --target py\|js\|ts\|go\|cs\|rs\|java [--signing-key <pem>]` | Anti-cheat check + full proof verification + idiomatic host-language package export, with optional Sigstore v0.3 build provenance (`witness attest-verify`). |
+| `witness bundle <files...> --runtime jvm\|dotnet --out <dir> --signing-key <pem>` | Emits a **Verified JVM or .NET Bundle v1** (`code.jar` / `code.dll` + `witness-manifest.json` + Sigstore v0.3 `bundle.sigstore.json` + optional `triage.json`), `cosign`-verifiable with purity attestations and `pre*`/`post*` checkers — see [`docs/BUNDLE_FORMAT.md`](docs/BUNDLE_FORMAT.md). |
 | `witness testgen <file.dfy> [--mode Block\|Path\|InlinedBlock]` | Exports a standalone Dafny `{:test}` boundary test suite via `dafny generate-tests`. |
 
 ---
@@ -157,7 +157,7 @@ Measured baseline on the 12-case corpus:
 ## Documentation & Policies
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Pipeline stages, soundness gates, incremental caching, and backend architecture.
-- [`docs/BUNDLE_FORMAT.md`](docs/BUNDLE_FORMAT.md) — Open standard specification for Verified JVM Bundles (Sigstore v0.3 + in-toto v1 + JSON Schemas in [`schemas/`](schemas/)).
+- [`docs/BUNDLE_FORMAT.md`](docs/BUNDLE_FORMAT.md) — Open standard specification for Verified Bundles (JVM & .NET) and build provenance attestations (Sigstore v0.3 + in-toto v1 + JSON Schemas in [`schemas/`](schemas/)).
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Current contribution policy (Issues & Discussions open; unsolicited PRs paused while backend interfaces stabilize toward v1.0).
 - [`SECURITY.md`](SECURITY.md) — Threat model and vulnerability disclosure policy.
 - [`LICENSE`](LICENSE) — Apache License 2.0 (Copyright 2026 Obsvra / Kevin Krom).

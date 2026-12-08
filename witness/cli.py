@@ -35,7 +35,15 @@ import tempfile
 from pathlib import Path
 
 from witness.build import SUPPORTED_TARGETS, build_verified
-from witness.bundle import build_jvm_bundle, generate_signing_keypair, verify_jvm_bundle
+from witness.bundle import (
+    SUPPORTED_BUNDLE_RUNTIMES,
+    SUPPORTED_KEY_ALGORITHMS,
+    build_dotnet_bundle,
+    build_jvm_bundle,
+    generate_signing_keypair,
+    verify_build_attestation,
+    verify_bundle,
+)
 from witness.cache import CacheEntry, get_or_verify
 from witness.converge import DEFAULT_MAX_ROUNDS, converge_spec
 from witness.envfile import load_env
@@ -140,8 +148,15 @@ def build_command(
     target: str = "py",
     out_dir: Path | None = None,
     method_name: str | None = None,
+    signing_key: Path | None = None,
 ) -> int:
-    res = build_verified(dfy_path, target=target, out_dir=out_dir, method_name=method_name)
+    res = build_verified(
+        dfy_path,
+        target=target,
+        out_dir=out_dir,
+        method_name=method_name,
+        signing_key=signing_key,
+    )
     if not res.success:
         print(f"BUILD FAILED ({target}): {res.error}")
         return 1
@@ -170,6 +185,22 @@ def build_command(
             print(f"  Java project: {res.artifact_dir}")
     else:
         print(f"VERIFIED & EXPORTED ({target}): {res.artifact_dir}")
+    if res.attestation_path is not None:
+        print(f"  Sigstore attestation: {res.attestation_path}")
+    return 0
+
+
+def attest_verify_command(attestation_path: Path, *, public_key: Path) -> int:
+    res = verify_build_attestation(attestation_path, public_key=public_key)
+    if not res.valid:
+        for err in res.errors:
+            print(f"INVALID: {err}")
+        return 1
+    pred = res.manifest or {}
+    print(f"ATTESTATION VALID: {attestation_path}")
+    print(f"  Method / Target: {pred.get('method_name')} ({pred.get('target')})")
+    print(f"  Lock status:     {pred.get('spec_lock_status')}")
+    print(f"  proof_cert_id:   {pred.get('proof_certificate_id')}")
     return 0
 
 
@@ -185,9 +216,9 @@ def triage_command(requirement: str, provider: str | None = None, out_path: Path
     return 0 if triage.formalizable else 1
 
 
-def keygen_command(private_out: Path, public_out: Path) -> int:
-    generate_signing_keypair(private_out, public_out)
-    print(f"Generated Ed25519 signing keypair:")
+def keygen_command(private_out: Path, public_out: Path, *, algorithm: str = "ed25519") -> int:
+    generate_signing_keypair(private_out, public_out, algorithm=algorithm)
+    print(f"Generated {algorithm} signing keypair:")
     print(f"  Private key (keep secret): {private_out}")
     print(f"  Public key  (share/pin):   {public_out}")
     return 0
@@ -196,6 +227,7 @@ def keygen_command(private_out: Path, public_out: Path) -> int:
 def bundle_command(
     dfy_paths: list[Path],
     *,
+    runtime: str = "jvm",
     manifest_path: Path | None = None,
     out_dir: Path,
     bundle_name: str = "witness-bundle",
@@ -216,7 +248,8 @@ def bundle_command(
             if fn.impl_path not in inputs:
                 inputs.append(fn.impl_path)
 
-    res = build_jvm_bundle(
+    builder = build_dotnet_bundle if runtime == "dotnet" else build_jvm_bundle
+    res = builder(
         inputs,
         out_dir=out_dir,
         bundle_name=bundle_name,
@@ -230,8 +263,11 @@ def bundle_command(
         print(f"BUNDLE FAILED: {res.error}")
         return 1
 
-    print(f"VERIFIED & BUNDLED ({len(res.functions)} function(s)): {res.bundle_dir}")
-    print(f"  code.jar:              {res.code_jar_path} (sha256:{res.code_jar_sha256})")
+    print(f"VERIFIED & BUNDLED [{runtime}] ({len(res.functions)} function(s)): {res.bundle_dir}")
+    if runtime == "dotnet":
+        print(f"  code.dll:              {res.code_artifact_path} (sha256:{res.code_artifact_sha256})")
+    else:
+        print(f"  code.jar:              {res.code_jar_path} (sha256:{res.code_jar_sha256})")
     print(f"  witness-manifest.json: {res.manifest_path} (sha256:{res.manifest_sha256})")
     if res.sig_path is not None:
         print(f"  bundle.sigstore.json:  {res.sig_path}")
@@ -247,7 +283,7 @@ def bundle_verify_command(
     public_key: Path | None = None,
     allow_unsigned: bool = False,
 ) -> int:
-    res = verify_jvm_bundle(bundle_dir, public_key=public_key, allow_unsigned=allow_unsigned)
+    res = verify_bundle(bundle_dir, public_key=public_key, allow_unsigned=allow_unsigned)
     for w in res.warnings:
         print(f"WARNING: {w}")
     if not res.valid:
@@ -256,9 +292,12 @@ def bundle_verify_command(
         return 1
     assert res.manifest is not None
     fns = [f["name"] for f in res.manifest.get("functions", [])]
+    is_dotnet = res.manifest.get("runtime") == "dotnet" or "code_dll" in res.manifest
+    code_label = "code.dll sha256" if is_dotnet else "code.jar sha256"
+    code_sha = res.manifest.get("code_dll", {}).get("sha256") if is_dotnet else res.manifest.get("code_jar", {}).get("sha256")
     print(f"BUNDLE VALID: {bundle_dir} ({res.manifest.get('bundle_name')} v{res.manifest.get('bundle_version')})")
     print(f"  Functions ({len(fns)}): {', '.join(fns)}")
-    print(f"  code.jar sha256:  {res.manifest.get('code_jar', {}).get('sha256')}")
+    print(f"  {code_label:16s} {code_sha}")
     print(f"  proof_cert_id:    {res.manifest.get('proof_certificate_id')}")
     return 0
 
@@ -545,29 +584,44 @@ def main(argv: list[str] | None = None) -> int:
     build_parser.add_argument("--target", choices=SUPPORTED_TARGETS, default="py")
     build_parser.add_argument("--out", dest="out_dir", type=Path, default=None)
     build_parser.add_argument("--method", dest="method_name", default=None)
+    build_parser.add_argument(
+        "--signing-key",
+        dest="signing_key",
+        type=Path,
+        default=None,
+        help="Emit a Sigstore v0.3 build provenance attestation signed with this PEM key",
+    )
+
+    attest_verify_parser = subparsers.add_parser(
+        "attest-verify", help="Verify a Sigstore v0.3 build provenance attestation against its built artifacts"
+    )
+    attest_verify_parser.add_argument("attestation_path", type=Path)
+    attest_verify_parser.add_argument("--public-key", dest="public_key", type=Path, required=True, help="Pinned PEM public key")
 
     keygen_parser = subparsers.add_parser(
-        "keygen", help="Generate an Ed25519 keypair for signing Witness JVM bundles"
+        "keygen", help="Generate a signing keypair for Witness bundles and build attestations"
     )
+    keygen_parser.add_argument("--algorithm", choices=SUPPORTED_KEY_ALGORITHMS, default="ed25519")
     keygen_parser.add_argument("--out-private", dest="private_out", type=Path, default=Path("witness-signing-key.pem"))
     keygen_parser.add_argument("--out-public", dest="public_out", type=Path, default=Path("witness-signing-pub.pem"))
 
     bundle_parser = subparsers.add_parser(
         "bundle",
-        help="Package unmodified Dafny-compiled JVM bytecode, manifest, attestations, and Sigstore v0.3 signature",
+        help="Package unmodified Dafny-compiled JVM or .NET bytecode, manifest, attestations, and Sigstore v0.3 signature",
     )
     bundle_parser.add_argument("dfy_paths", nargs="*", type=Path)
+    bundle_parser.add_argument("--runtime", choices=SUPPORTED_BUNDLE_RUNTIMES, default="jvm", help="Target managed runtime (jvm or dotnet)")
     bundle_parser.add_argument("--manifest", dest="manifest_path", type=Path, default=None, help="Read .dfy targets from witness.toml")
     bundle_parser.add_argument("--out", dest="out_dir", type=Path, required=True, help="Output bundle directory")
     bundle_parser.add_argument("--name", dest="bundle_name", default="witness-bundle")
     bundle_parser.add_argument("--version", dest="bundle_version", default="0.1.0")
-    bundle_parser.add_argument("--signing-key", dest="signing_key", type=Path, default=None, help="PKCS#8 Ed25519 private key PEM")
+    bundle_parser.add_argument("--signing-key", dest="signing_key", type=Path, default=None, help="PKCS#8 private key PEM (Ed25519 or ECDSA P-256)")
     bundle_parser.add_argument("--allow-unsigned", action="store_true", help="Emit bundle without bundle.sigstore.json (local dev only)")
     bundle_parser.add_argument("--triage", dest="triage_path", type=Path, default=None, help="Optional Stage 0 triage.json to include")
     bundle_parser.add_argument("--require-locked-specs", action="store_true", help="Fail if any input lacks specs/<Method>.locked.json")
 
     bundle_verify_parser = subparsers.add_parser(
-        "bundle-verify", help="Verify a Witness JVM bundle's hashes, bytecode purity scan, and Ed25519 signature"
+        "bundle-verify", help="Verify a Witness JVM or .NET bundle's hashes, purity scan, and Sigstore signature"
     )
     bundle_verify_parser.add_argument("bundle_dir", type=Path)
     bundle_verify_parser.add_argument("--public-key", dest="public_key", type=Path, default=None, help="Pinned Ed25519 public key PEM")
@@ -593,10 +647,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "triage":
         return triage_command(args.requirement, provider=args.provider, out_path=args.out_path)
     if args.command == "keygen":
-        return keygen_command(args.private_out, args.public_out)
+        return keygen_command(args.private_out, args.public_out, algorithm=args.algorithm)
     if args.command == "bundle":
         return bundle_command(
             args.dfy_paths,
+            runtime=args.runtime,
             manifest_path=args.manifest_path,
             out_dir=args.out_dir,
             bundle_name=args.bundle_name,
@@ -612,10 +667,18 @@ def main(argv: list[str] | None = None) -> int:
             public_key=args.public_key,
             allow_unsigned=args.allow_unsigned,
         )
+    if args.command == "attest-verify":
+        return attest_verify_command(args.attestation_path, public_key=args.public_key)
     if args.command == "testgen":
         return testgen_command(args.dfy_path, mode=args.mode, method_name=args.method_name, out_path=args.out_path)
     if args.command == "build":
-        return build_command(args.dfy_path, target=args.target, out_dir=args.out_dir, method_name=args.method_name)
+        return build_command(
+            args.dfy_path,
+            target=args.target,
+            out_dir=args.out_dir,
+            method_name=args.method_name,
+            signing_key=args.signing_key,
+        )
     if args.command == "ui":
         return serve_ui(
             Path.cwd(),

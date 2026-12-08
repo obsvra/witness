@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://witness.obsvra.com/schemas/witness-build-attestation.v1.schema.json",
+  "title": "Witness Build Provenance Predicate (v1)",
+  "description": "In-toto v1 predicate schema (`https://witness.obsvra.com/attestation/build/v1`) emitted by `witness build --signing-key` across all target languages.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "format_version",
+    "witness_version",
+    "target",
+    "method_name",
+    "source_file",
+    "verdict",
+    "spec_lock_status",
+    "locked_spec_hash",
+    "spec_hash",
+    "impl_hash",
+    "proof_certificate_id",
+    "toolchain"
+  ],
+  "properties": {
+    "format_version": { "const": "1" },
+    "witness_version": { "type": "string", "minLength": 1 },
+    "target": {
+      "type": "string",
+      "enum": ["py", "js", "ts", "go", "cs", "rs", "java"]
+    },
+    "method_name": { "type": "string", "minLength": 1 },
+    "source_file": { "type": "string", "minLength": 1 },
+    "verdict": { "type": "string", "enum": ["VERIFIED"] },
+    "spec_lock_status": { "type": "string", "enum": ["locked", "inline"] },
+    "locked_spec_hash": {
+      "anyOf": [
+        { "$ref": "#/$defs/sha256Hex" },
+        { "type": "null" }
+      ]
+    },
+    "spec_hash": { "$ref": "#/$defs/sha256Hex" },
+    "impl_hash": { "$ref": "#/$defs/sha256Hex" },
+    "proof_certificate_id": { "$ref": "#/$defs/sha256Hex" },
+    "toolchain": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["dafny", "z3", "toolchain_hash"],
+      "properties": {
+        "dafny": { "type": "string", "minLength": 1 },
+        "z3": { "type": "string", "minLength": 1 },
+        "toolchain_hash": {
+          "type": "string",
+          "pattern": "^$|^[0-9a-f]{64}$"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  }
+}

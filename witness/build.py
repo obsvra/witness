@@ -33,7 +33,7 @@ import shutil
 import subprocess
 import tempfile
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from witness.build_native import build_cs_verified, build_go_verified, build_java_verified, build_rs_verified
@@ -142,6 +142,7 @@ class BuildResult:
     types_path: Path | None = None
     artifact_dir: Path | None = None
     artifacts: list[Path] = field(default_factory=list)
+    attestation_path: Path | None = None
     error: str | None = None
 
 
@@ -803,6 +804,26 @@ def _patch_dafny_js_bundle(raw_js: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _maybe_attest_build(
+    res: BuildResult,
+    *,
+    dfy_path: Path,
+    signing_key: Path | str | None,
+    lock_path: Path,
+) -> BuildResult:
+    if not res.success or signing_key is None:
+        return res
+    from witness.bundle import attest_build_result
+
+    att_path = attest_build_result(
+        res,
+        dfy_path=dfy_path,
+        signing_key=Path(signing_key),
+        toolchain_lock=lock_path,
+    )
+    return replace(res, attestation_path=att_path, artifacts=[*res.artifacts, att_path])
+
+
 def build_verified(
     dfy_path: Path,
     *,
@@ -811,6 +832,7 @@ def build_verified(
     method_name: str | None = None,
     dafny_bin: Path | str | None = None,
     lock_path: Path = DEFAULT_TOOLCHAIN_LOCK,
+    signing_key: Path | str | None = None,
 ) -> BuildResult:
     """Verify and compile `dfy_path` into a ready-to-use target-language artifact."""
     if target not in SUPPORTED_TARGETS:
@@ -820,6 +842,14 @@ def build_verified(
     source = dfy_path.read_text()
     sig = parse_primary_signature(source, method_name=method_name)
     resolved_out = Path(out_dir) if out_dir is not None else (dfy_path.parent.parent / "dist" / "verified")
+    if signing_key is not None and not Path(signing_key).exists():
+        return BuildResult(
+            success=False,
+            target=target,
+            method_name=sig.method_name,
+            out_dir=resolved_out,
+            error=f"Signing key not found: {signing_key}",
+        )
 
     # 1. Soundness gate: refuse to export any file containing cheating constructs.
     cheat = check_anti_cheat(source, backend="dafny")
@@ -836,42 +866,62 @@ def build_verified(
     source_sha = hashlib.sha256(source.encode()).hexdigest()
     toolchain = _toolchain_label(lock_path)
 
-    # Delegate native compiled targets (Go, C#, Rust) to dedicated idiomatic wrappers.
+    # Delegate native compiled targets (Go, C#, Rust, Java) to dedicated idiomatic wrappers.
     if target == "go":
-        return build_go_verified(
-            dfy_path,
-            sig,
-            resolved_out=resolved_out,
-            binary=binary,
-            source_sha=source_sha,
-            toolchain=toolchain,
+        return _maybe_attest_build(
+            build_go_verified(
+                dfy_path,
+                sig,
+                resolved_out=resolved_out,
+                binary=binary,
+                source_sha=source_sha,
+                toolchain=toolchain,
+            ),
+            dfy_path=dfy_path,
+            signing_key=signing_key,
+            lock_path=lock_path,
         )
     if target == "cs":
-        return build_cs_verified(
-            dfy_path,
-            sig,
-            resolved_out=resolved_out,
-            binary=binary,
-            source_sha=source_sha,
-            toolchain=toolchain,
+        return _maybe_attest_build(
+            build_cs_verified(
+                dfy_path,
+                sig,
+                resolved_out=resolved_out,
+                binary=binary,
+                source_sha=source_sha,
+                toolchain=toolchain,
+            ),
+            dfy_path=dfy_path,
+            signing_key=signing_key,
+            lock_path=lock_path,
         )
     if target == "rs":
-        return build_rs_verified(
-            dfy_path,
-            sig,
-            resolved_out=resolved_out,
-            binary=binary,
-            source_sha=source_sha,
-            toolchain=toolchain,
+        return _maybe_attest_build(
+            build_rs_verified(
+                dfy_path,
+                sig,
+                resolved_out=resolved_out,
+                binary=binary,
+                source_sha=source_sha,
+                toolchain=toolchain,
+            ),
+            dfy_path=dfy_path,
+            signing_key=signing_key,
+            lock_path=lock_path,
         )
     if target == "java":
-        return build_java_verified(
-            dfy_path,
-            sig,
-            resolved_out=resolved_out,
-            binary=binary,
-            source_sha=source_sha,
-            toolchain=toolchain,
+        return _maybe_attest_build(
+            build_java_verified(
+                dfy_path,
+                sig,
+                resolved_out=resolved_out,
+                binary=binary,
+                source_sha=source_sha,
+                toolchain=toolchain,
+            ),
+            dfy_path=dfy_path,
+            signing_key=signing_key,
+            lock_path=lock_path,
         )
 
     # 2. Verify + compile (NEVER `--no-verify`).
@@ -919,14 +969,19 @@ def build_verified(
                 toolchain=toolchain,
             )
             wrapper_path.write_text(wrapper_code)
-            return BuildResult(
-                success=True,
-                target=target,
-                method_name=sig.method_name,
-                out_dir=resolved_out,
-                wrapper_path=wrapper_path,
-                artifact_dir=dest_artifact_dir,
-                artifacts=[wrapper_path, dest_artifact_dir],
+            return _maybe_attest_build(
+                BuildResult(
+                    success=True,
+                    target=target,
+                    method_name=sig.method_name,
+                    out_dir=resolved_out,
+                    wrapper_path=wrapper_path,
+                    artifact_dir=dest_artifact_dir,
+                    artifacts=[wrapper_path, dest_artifact_dir],
+                ),
+                dfy_path=dfy_path,
+                signing_key=signing_key,
+                lock_path=lock_path,
             )
 
         if target in ("js", "ts"):
@@ -960,15 +1015,20 @@ def build_verified(
                     toolchain=toolchain,
                 )
             )
-            return BuildResult(
-                success=True,
-                target=target,
-                method_name=sig.method_name,
-                out_dir=resolved_out,
-                wrapper_path=wrapper_mjs,
-                types_path=types_dts,
-                artifact_dir=dest_artifact_dir,
-                artifacts=[wrapper_mjs, types_dts, dest_artifact_dir],
+            return _maybe_attest_build(
+                BuildResult(
+                    success=True,
+                    target=target,
+                    method_name=sig.method_name,
+                    out_dir=resolved_out,
+                    wrapper_path=wrapper_mjs,
+                    types_path=types_dts,
+                    artifact_dir=dest_artifact_dir,
+                    artifacts=[wrapper_mjs, types_dts, dest_artifact_dir],
+                ),
+                dfy_path=dfy_path,
+                signing_key=signing_key,
+                lock_path=lock_path,
             )
 
         # Go / C# targets: copy all generated outputs into `<out>/<snake_name>-<target>/`.
