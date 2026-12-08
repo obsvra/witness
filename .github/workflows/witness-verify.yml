@@ -45,7 +45,7 @@ jobs:
           witness keygen --algorithm ed25519 --out-private /tmp/ci-bundle-keys/ci.pem --out-public /tmp/ci-bundle-keys/ci.pub.pem
           witness keygen --algorithm ecdsa-p256 --out-private /tmp/ci-bundle-keys/ec.pem --out-public /tmp/ci-bundle-keys/ec.pub.pem
 
-          witness bundle src/split_payment.dfy src/apply_fee_cap.dfy src/post_transaction.dfy \
+          witness bundle src/split_payment.dfy src/apply_fee_cap.dfy src/post_transaction.dfy src/post_ledger.dfy \
             --runtime jvm \
             --out /tmp/ci-bundle \
             --name witness-ci-jvm \
@@ -65,7 +65,7 @@ jobs:
             --insecure-ignore-tlog \
             --type https://witness.obsvra.com/attestation/bundle/v1
 
-          witness bundle src/split_payment.dfy src/apply_fee_cap.dfy src/post_transaction.dfy \
+          witness bundle src/split_payment.dfy src/apply_fee_cap.dfy src/post_transaction.dfy src/post_ledger.dfy \
             --runtime dotnet \
             --out /tmp/ci-dotnet-bundle \
             --name witness-ci-dotnet \

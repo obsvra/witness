@@ -39,3 +39,9 @@ name = "PostTransaction"
 impl = "src/post_transaction.dfy"
 spec = "specs/PostTransaction.locked.json"
 depends_on = []
+
+[[functions]]
+name = "PostLedger"
+impl = "src/post_ledger.dfy"
+spec = "specs/PostLedger.locked.json"
+depends_on = []

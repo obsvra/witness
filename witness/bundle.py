@@ -281,8 +281,72 @@ def _dafny_jvm_ident(dafny_ident: str) -> str:
     return dafny_ident.replace("_", "__")
 
 
-def _build_contract_checkers_source(
+@dataclass(frozen=True)
+class _StatePassingInfo:
+    state_datatype: str
+    state_parameter: str
+    state_result: str
+    init_sig: ExportedSignature
+    init_returns: list[tuple[str, str]]
+    init_requires: list[str]
+    init_ensures: list[str]
+
+
+_BUNDLE_METHOD_HEAD_RE = re.compile(
+    r"\bmethod\s+(?:\{[^}]*\}\s*)*(?P<name>[A-Za-z_][A-Za-z0-9_']*)\s*\(",
+    re.MULTILINE,
+)
+
+
+def _detect_state_passing_info(
     dfy_source: str,
+    sig: ExportedSignature,
+    returns: list[tuple[str, str]],
+) -> _StatePassingInfo | None:
+    """Detect Dafny functional state-passing methods `(state: S, ...) -> (nextState: S, ...)` with an `Init*` method."""
+    dt_names = {dt.name for dt in sig.datatypes}
+    if not dt_names:
+        return None
+
+    matched_pair: tuple[str, str, str] | None = None
+    for pname, ptype in sig.params:
+        dt = ptype.strip()
+        if dt not in dt_names:
+            continue
+        for rname, rtype in returns:
+            if rtype.strip() == dt:
+                matched_pair = (dt, pname, rname)
+                break
+        if matched_pair is not None:
+            break
+    if matched_pair is None:
+        return None
+
+    state_dt, state_param, state_ret = matched_pair
+    candidates = [
+        m.group("name")
+        for m in _BUNDLE_METHOD_HEAD_RE.finditer(dfy_source)
+        if m.group("name") != sig.method_name and not m.group("name").startswith(("Check", "WitnessCheck"))
+    ]
+    candidates.sort(key=lambda n: (0 if n.startswith("Init") else 1))
+    for cand_name in candidates:
+        init_sig = parse_primary_signature(dfy_source, method_name=cand_name)
+        init_returns, init_requires, init_ensures = _parse_method_details(dfy_source, cand_name)
+        if len(init_returns) == 1 and init_returns[0][1].strip() == state_dt:
+            if all(pt.strip() != state_dt for _, pt in init_sig.params):
+                return _StatePassingInfo(
+                    state_datatype=state_dt,
+                    state_parameter=state_param,
+                    state_result=state_ret,
+                    init_sig=init_sig,
+                    init_returns=init_returns,
+                    init_requires=init_requires,
+                    init_ensures=init_ensures,
+                )
+    return None
+
+
+def _build_checkers_for_method(
     sig: ExportedSignature,
     returns: list[tuple[str, str]],
     requires: list[str],
@@ -292,11 +356,11 @@ def _build_contract_checkers_source(
     include_post: bool = True,
     include_individual: bool = True,
     wrap_multi_return_tuple: bool = True,
-) -> tuple[str, dict[str, Any]]:
-    """Append pure Dafny boolean `pre<Method>` / `post<Method>` functions to `dfy_source`."""
+) -> tuple[list[str], dict[str, Any]]:
+    """Synthesize Dafny boolean `pre<Method>` / `post<Method>` function declarations and metadata."""
     pascal = "".join(p[:1].upper() + p[1:] for p in sig.python_name.split("_") if p) or sig.method_name
     # Widen top-level `nat` params to `int` inside contract checkers so untrusted
-    # JVM inputs (e.g. negative integers) are explicitly rejected by returning false.
+    # host inputs (e.g. negative integers) are explicitly rejected by returning false.
     widened_params: list[str] = []
     nat_guards: list[str] = []
     for pname, ptype in sig.params:
@@ -381,13 +445,39 @@ def _build_contract_checkers_source(
     else:
         post_clause_names = [None for _ in ensures]
 
-    augmented = dfy_source.rstrip() + "\n\n" + "\n\n".join(decls) + "\n" if decls else dfy_source
     meta = {
         "pre_check_method": _dafny_jvm_ident(pre_name) if pre_name is not None else None,
         "post_check_method": _dafny_jvm_ident(post_name) if post_name is not None else None,
         "preconditions": [{"text": txt, "check_method": cm} for txt, cm in zip(requires, pre_clause_names)],
         "postconditions": [{"text": txt, "check_method": cm} for txt, cm in zip(ensures, post_clause_names)],
     }
+    return decls, meta
+
+
+def _build_contract_checkers_source(
+    dfy_source: str,
+    sig: ExportedSignature,
+    returns: list[tuple[str, str]],
+    requires: list[str],
+    ensures: list[str],
+    *,
+    include_pre: bool = True,
+    include_post: bool = True,
+    include_individual: bool = True,
+    wrap_multi_return_tuple: bool = True,
+) -> tuple[str, dict[str, Any]]:
+    """Append pure Dafny boolean `pre<Method>` / `post<Method>` functions to `dfy_source`."""
+    decls, meta = _build_checkers_for_method(
+        sig,
+        returns,
+        requires,
+        ensures,
+        include_pre=include_pre,
+        include_post=include_post,
+        include_individual=include_individual,
+        wrap_multi_return_tuple=wrap_multi_return_tuple,
+    )
+    augmented = dfy_source.rstrip() + "\n\n" + "\n\n".join(decls) + "\n" if decls else dfy_source
     return augmented, meta
 
 
@@ -1095,21 +1185,21 @@ def _resolve_javac_bin() -> str | None:
     return None
 
 
-def _translate_with_contract_checkers(
+def _translate_unit_with_checkers(
     dfy_path: Path,
     *,
+    target_backend: str,
     binary: Path | str,
     tmp_out: Path,
     sig: ExportedSignature,
     returns: list[tuple[str, str]],
     requires: list[str],
     ensures: list[str],
-) -> tuple[bool, dict[str, Any], str]:
-    """Translate `dfy_path` (plus synthesized `pre_*`/`post_*` boolean checkers)
-    via `dafny translate java --enforce-determinism --include-runtime`.
-
-    Falls back cleanly if a postcondition/clause uses ghost-only syntax inside
-    a compiled function body, without ever modifying the proven method itself.
+    wrap_multi_return_tuple: bool,
+    state_info: _StatePassingInfo | None = None,
+) -> tuple[bool, dict[str, Any], dict[str, Any] | None, str]:
+    """Translate `dfy_path` (plus primary and optional initializer contract checkers)
+    via `dafny translate <backend> --enforce-determinism --include-runtime`.
     """
     raw_source = dfy_path.read_text()
     strategies = [
@@ -1128,9 +1218,11 @@ def _translate_with_contract_checkers(
                 "preconditions": [{"text": c, "check_method": None} for c in requires],
                 "postconditions": [{"text": c, "check_method": None} for c in ensures],
             }
+            init_meta: dict[str, Any] | None = (
+                {"pre_check_method": None, "post_check_method": None} if state_info is not None else None
+            )
         else:
-            src_to_compile, meta = _build_contract_checkers_source(
-                raw_source,
+            decls, meta = _build_checkers_for_method(
                 sig,
                 returns,
                 requires,
@@ -1138,18 +1230,38 @@ def _translate_with_contract_checkers(
                 include_pre=inc_pre,
                 include_post=inc_post,
                 include_individual=inc_indiv,
+                wrap_multi_return_tuple=wrap_multi_return_tuple,
             )
+            init_meta = None
+            if state_info is not None:
+                init_decls, init_meta = _build_checkers_for_method(
+                    state_info.init_sig,
+                    state_info.init_returns,
+                    state_info.init_requires,
+                    state_info.init_ensures,
+                    include_pre=inc_pre,
+                    include_post=inc_post,
+                    include_individual=False,
+                    wrap_multi_return_tuple=wrap_multi_return_tuple,
+                )
+                decls.extend(init_decls)
+            src_to_compile = raw_source.rstrip() + "\n\n" + "\n\n".join(decls) + "\n" if decls else raw_source
 
         cand_dfy = tmp_out.parent / f"{tmp_out.name}_unit.dfy"
         cand_dfy.write_text(src_to_compile)
-        java_out_dir = tmp_out.parent / f"{tmp_out.name}-java"
-        if java_out_dir.exists():
-            shutil.rmtree(java_out_dir)
+        if target_backend == "java":
+            out_dir = tmp_out.parent / f"{tmp_out.name}-java"
+            if out_dir.exists():
+                shutil.rmtree(out_dir)
+        else:
+            cs_out = tmp_out.parent / f"{tmp_out.name}.cs"
+            if cs_out.exists():
+                cs_out.unlink()
 
         cmd = [
             str(binary),
             "translate",
-            "java",
+            target_backend,
             "--enforce-determinism",
             "--include-runtime",
             str(cand_dfy),
@@ -1158,10 +1270,35 @@ def _translate_with_contract_checkers(
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode == 0:
-            return True, meta, ""
+            if target_backend == "java" or (tmp_out.parent / f"{tmp_out.name}.cs").exists():
+                return True, meta, init_meta, ""
         last_err = (proc.stdout + "\n" + proc.stderr).strip()
 
-    return False, {}, last_err
+    return False, {}, None, last_err
+
+
+def _translate_with_contract_checkers(
+    dfy_path: Path,
+    *,
+    binary: Path | str,
+    tmp_out: Path,
+    sig: ExportedSignature,
+    returns: list[tuple[str, str]],
+    requires: list[str],
+    ensures: list[str],
+) -> tuple[bool, dict[str, Any], str]:
+    ok, meta, _, err = _translate_unit_with_checkers(
+        dfy_path,
+        target_backend="java",
+        binary=binary,
+        tmp_out=tmp_out,
+        sig=sig,
+        returns=returns,
+        requires=requires,
+        ensures=ensures,
+        wrap_multi_return_tuple=True,
+    )
+    return ok, meta, err
 
 
 def _write_deterministic_jar(classes_dir: Path, jar_path: Path, witness_ver: str) -> None:
@@ -1304,16 +1441,20 @@ def build_jvm_bundle(
             spec_hashes.append(f"{sig.method_name}:{spec_hash}")
             impl_hashes.append(f"{sig.method_name}:{impl_hash}")
 
+            state_info = _detect_state_passing_info(raw_source, sig, returns)
             tmp_out = tmp_path / f"tr_{pkg_slug}" / pkg_slug
             tmp_out.parent.mkdir(parents=True, exist_ok=True)
-            ok, contract_meta, err = _translate_with_contract_checkers(
+            ok, contract_meta, init_contract_meta, err = _translate_unit_with_checkers(
                 dfy_path,
+                target_backend="java",
                 binary=binary,
                 tmp_out=tmp_out,
                 sig=sig,
                 returns=returns,
                 requires=requires,
                 ensures=ensures,
+                wrap_multi_return_tuple=True,
+                state_info=state_info,
             )
             if not ok:
                 return BundleResult(
@@ -1424,17 +1565,47 @@ def build_jvm_bundle(
                 return_shape = "void"
                 java_ret = "void"
 
+            if state_info is not None:
+                init_params = [
+                    {
+                        "name": ipname,
+                        "witness_type": iptype,
+                        "java_type": _dafny_type_to_jvm_runtime(iptype, internal_pkg, dt_names),
+                        "range": _infer_declared_range(ipname, iptype, state_info.init_requires),
+                    }
+                    for ipname, iptype in state_info.init_sig.params
+                ]
+                fn_purity = "stateful"
+                invocation_obj: dict[str, Any] = {
+                    "kind": "state_passing",
+                    "class": f"{internal_pkg}.__default",
+                    "method": sig.method_name,
+                    "state_type": f"{internal_pkg}.{state_info.state_datatype}",
+                    "state_parameter": state_info.state_parameter,
+                    "state_result": state_info.state_result,
+                    "initializer": {
+                        "class": f"{internal_pkg}.__default",
+                        "method": state_info.init_sig.method_name,
+                        "parameters": init_params,
+                        "pre_check_method": init_contract_meta.get("pre_check_method") if init_contract_meta else None,
+                        "post_check_method": init_contract_meta.get("post_check_method") if init_contract_meta else None,
+                    },
+                }
+            else:
+                fn_purity = "pure"
+                invocation_obj = {
+                    "kind": "static",
+                    "class": f"{internal_pkg}.__default",
+                    "method": sig.method_name,
+                }
+
             fn_entries.append(
                 {
                     "name": sig.method_name,
                     "source_file": dfy_path.name,
                     "verdict": "VERIFIED",
-                    "purity": "pure",
-                    "invocation": {
-                        "kind": "static",
-                        "class": f"{internal_pkg}.__default",
-                        "method": sig.method_name,
-                    },
+                    "purity": fn_purity,
+                    "invocation": invocation_obj,
                     "numeric_semantics": _infer_numeric_semantics(sig, returns),
                     "parameters": param_entries,
                     "results": result_entries,
@@ -1869,60 +2040,18 @@ def _translate_cs_with_contract_checkers(
     requires: list[str],
     ensures: list[str],
 ) -> tuple[bool, dict[str, Any], str]:
-    raw_source = dfy_path.read_text()
-    strategies = [
-        (True, True, True),
-        (True, True, False),
-        (True, False, False),
-        (False, False, False),
-    ]
-    last_err = ""
-    for inc_pre, inc_post, inc_indiv in strategies:
-        if not inc_pre and not inc_post and not inc_indiv:
-            src_to_compile = raw_source
-            meta = {
-                "pre_check_method": None,
-                "post_check_method": None,
-                "preconditions": [{"text": c, "check_method": None} for c in requires],
-                "postconditions": [{"text": c, "check_method": None} for c in ensures],
-            }
-        else:
-            src_to_compile, meta = _build_contract_checkers_source(
-                raw_source,
-                sig,
-                returns,
-                requires,
-                ensures,
-                include_pre=inc_pre,
-                include_post=inc_post,
-                include_individual=inc_indiv,
-                wrap_multi_return_tuple=False,
-            )
-
-        cand_dfy = tmp_out.parent / f"{tmp_out.name}_unit.dfy"
-        cand_dfy.write_text(src_to_compile)
-        cs_out_file = tmp_out.parent / f"{tmp_out.name}.cs"
-        if cs_out_file.exists():
-            cs_out_file.unlink()
-
-        cmd = [
-            str(binary),
-            "translate",
-            "cs",
-            "--enforce-determinism",
-            "--include-runtime",
-            str(cand_dfy),
-            "--output",
-            str(tmp_out),
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
-        if proc.returncode == 0 and cs_out_file.exists():
-            # Dafny C# backend emits literal identifier names with single `_` preserved? No,
-            # wait: Dafny C# escapes `_` -> `__` on method names; sync meta names if `_` appears.
-            return True, meta, ""
-        last_err = (proc.stdout + "\n" + proc.stderr).strip()
-
-    return False, {}, last_err
+    ok, meta, _, err = _translate_unit_with_checkers(
+        dfy_path,
+        target_backend="cs",
+        binary=binary,
+        tmp_out=tmp_out,
+        sig=sig,
+        returns=returns,
+        requires=requires,
+        ensures=ensures,
+        wrap_multi_return_tuple=False,
+    )
+    return ok, meta, err
 
 
 def _split_dafny_cs_unit(raw_cs: str, internal_ns: str) -> tuple[str, str]:
@@ -2080,16 +2209,20 @@ def build_dotnet_bundle(
             spec_hashes.append(f"{sig.method_name}:{spec_hash}")
             impl_hashes.append(f"{sig.method_name}:{impl_hash}")
 
+            state_info = _detect_state_passing_info(raw_source, sig, returns)
             tmp_out = tmp_path / f"tr_{pkg_slug}" / pkg_slug
             tmp_out.parent.mkdir(parents=True, exist_ok=True)
-            ok, contract_meta, err = _translate_cs_with_contract_checkers(
+            ok, contract_meta, init_contract_meta, err = _translate_unit_with_checkers(
                 dfy_path,
+                target_backend="cs",
                 binary=binary,
                 tmp_out=tmp_out,
                 sig=sig,
                 returns=returns,
                 requires=requires,
                 ensures=ensures,
+                wrap_multi_return_tuple=False,
+                state_info=state_info,
             )
             if not ok:
                 return BundleResult(
@@ -2188,17 +2321,47 @@ def build_dotnet_bundle(
                 return_shape = "void"
                 clr_ret = "System.Void"
 
+            if state_info is not None:
+                init_params = [
+                    {
+                        "name": ipname,
+                        "witness_type": iptype,
+                        "clr_type": _dafny_type_to_clr_runtime(iptype, internal_ns, dt_names),
+                        "range": _infer_declared_range(ipname, iptype, state_info.init_requires),
+                    }
+                    for ipname, iptype in state_info.init_sig.params
+                ]
+                fn_purity = "stateful"
+                invocation_obj: dict[str, Any] = {
+                    "kind": "state_passing",
+                    "type": f"{internal_ns}.__default",
+                    "method": sig.method_name,
+                    "state_type": f"{internal_ns}.{state_info.state_datatype}",
+                    "state_parameter": state_info.state_parameter,
+                    "state_result": state_info.state_result,
+                    "initializer": {
+                        "type": f"{internal_ns}.__default",
+                        "method": state_info.init_sig.method_name,
+                        "parameters": init_params,
+                        "pre_check_method": init_contract_meta.get("pre_check_method") if init_contract_meta else None,
+                        "post_check_method": init_contract_meta.get("post_check_method") if init_contract_meta else None,
+                    },
+                }
+            else:
+                fn_purity = "pure"
+                invocation_obj = {
+                    "kind": "static",
+                    "type": f"{internal_ns}.__default",
+                    "method": sig.method_name,
+                }
+
             fn_entries.append(
                 {
                     "name": sig.method_name,
                     "source_file": dfy_path.name,
                     "verdict": "VERIFIED",
-                    "purity": "pure",
-                    "invocation": {
-                        "kind": "static",
-                        "type": f"{internal_ns}.__default",
-                        "method": sig.method_name,
-                    },
+                    "purity": fn_purity,
+                    "invocation": invocation_obj,
                     "numeric_semantics": _infer_numeric_semantics(sig, returns),
                     "parameters": param_entries,
                     "results": result_entries,

@@ -69,11 +69,24 @@ Producer requirements:
 
 ### 4.2 Function Entry Differences & Contract Checkers
 
-- Each `functions[]` entry carries `verdict: "VERIFIED"`, `purity: "pure"`, `numeric_semantics`, `parameters[]`, `results[]`, `contracts`, `spec_lock_status` (`"locked" | "inline"`), `locked_spec_hash`, `spec_hash`, and `impl_hash`.
+- Each `functions[]` entry carries `verdict: "VERIFIED"`, `purity: "pure" | "stateful"`, `numeric_semantics`, `parameters[]`, `results[]`, `contracts`, `spec_lock_status` (`"locked" | "inline"`), `locked_spec_hash`, `spec_hash`, and `impl_hash`.
 - Type & invocation metadata match the runtime:
   - **JVM**: `invocation.class` + `java_type` / `java_return_type`; `return_shape` is `"void"`, `"single"`, or `"tuple"` (`dafny.TupleN`), and `post<Method>` takes `(parameters..., dafny.TupleN)` even for named multi-returns (`results[]` keeps semantic names such as `accepted`, `newBalance`).
   - **.NET**: `invocation.type` + `clr_type` / `clr_return_type` (`System.Numerics.BigInteger`, `System.Boolean`, `Dafny.ISequence`, etc.); native Dafny multi-return methods (`returns (accepted: bool, newBalance: int)`) map to CLR `out` parameters (`return_shape: "out_params"`, `clr_return_type: "System.Void"`), and `post<Method>` takes `(parameters..., out_results...)` flat so the consumer's `object[]` reflection array passes straight into `post<Method>` cleanly.
 - Synthesized `pre*` / `post*` boolean checkers widen top-level `nat` arguments to `int` (`BigInteger`) and explicitly guard `arg >= 0` so negative inputs from untyped hosts return `false`.
+
+### 4.3 Stateful Functions (`invocation.kind: "state_passing"`)
+
+Stateful verified kernels pass an immutable state datatype by value (`(state: LedgerState, ...) -> (nextState: LedgerState, ...)`), avoiding mutable heap framing and deep `__copy()` helpers while keeping contract checkers identical to pure functions:
+
+- `purity` is `"stateful"`, and `invocation.kind` is `"state_passing"` with:
+  - `state_type`: qualified JVM class or CLR type name of the state datatype (`witness.bundle.post_ledger.LedgerState`). Multiple functions in the same bundle **MAY** share the same `state_type`.
+  - `state_parameter` and `state_result`: names of the slots inside `parameters[]` and `results[]` carrying the state value.
+  - `initializer`: `{"class" | "type", "method", "parameters", "pre_check_method", "post_check_method"}` describing the verified static constructor/initializer method (`InitLedger`).
+- **Conformant Consumer Lifecycle**:
+  1. **Initialize state (once per key / instance)**: Validate init inputs against `initializer.parameters[].range`, invoke `initializer.pre_check_method(initArgs...)`, invoke `initializer.method(initArgs...)`, and verify `initializer.post_check_method(initArgs..., initialState)`. Store the immutable reference with no copying needed.
+  2. **Execute step**: `state_parameter` is supplied automatically from the held state reference (never an external input column); remaining inputs are checked against `parameters[].range`, then `contracts.pre_check_method(state, args...)`. If precondition checks fail, skip the call and leave the held state unchanged.
+  3. **Update & return outputs**: Invoke `invocation.method(state, args...)`, verify `contracts.post_check_method(state, args..., rawReturn)`, extract `state_result` as the new held state reference, and expose all non-`state_result` entries in `results[]` as output values. When `state_result` is the sole return value (`return_shape: "single"`), there are no extra value columns beyond contract check flags. State datatype fields (`dtor_*`) are always described in `datatypes[]` for optional inspection or checkpointing.
 
 ---
 

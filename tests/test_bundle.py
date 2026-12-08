@@ -140,6 +140,14 @@ def _validate_stdlib(
         for key, prop_schema in props.items():
             if key in instance:
                 _validate_stdlib(instance[key], prop_schema, root=root_schema, path=f"{path}.{key}")
+        if "if" in schema and "then" in schema:
+            try:
+                _validate_stdlib(instance, schema["if"], root=root_schema, path=path)
+                cond_matched = True
+            except AssertionError:
+                cond_matched = False
+            if cond_matched:
+                _validate_stdlib(instance, schema["then"], root=root_schema, path=path)
 
 
 def _assert_valid_schema_doc(instance: object, schema: dict) -> None:
@@ -234,6 +242,130 @@ def _make_minimal_class_with_ref(owner: str, member: str, desc: str = "()V") -> 
     header = struct.pack(">IHHH", 0xCAFEBABE, 0, 61, 11)
     tail = struct.pack(">HHHH", 0x0021, 6, 7, 0) + struct.pack(">HHH", 0, 0, 0)
     return header + b"".join(cp_parts) + tail
+
+
+POST_LEDGER_DFY = _REPO_ROOT / "src" / "post_ledger.dfy"
+
+
+class TestStatePassingSchema(unittest.TestCase):
+    def test_state_passing_schema_allows_shared_state_type_and_enforces_required_fields(self) -> None:
+        jvm_schema = json.loads(_MANIFEST_SCHEMA_PATH.read_text())
+        dotnet_schema = json.loads(_DOTNET_MANIFEST_SCHEMA_PATH.read_text())
+
+        def _make_fn(name: str, is_jvm: bool) -> dict:
+            key = "class" if is_jvm else "type"
+            tkey = "java_type" if is_jvm else "clr_type"
+            rkey = "java_return_type" if is_jvm else "clr_return_type"
+            pkg = "witness.bundle.post_ledger" if is_jvm else "Witness.Bundle.PostLedger"
+            state_type = f"{pkg}.LedgerState"
+            return {
+                "name": name,
+                "source_file": "post_ledger.dfy",
+                "verdict": "VERIFIED",
+                "purity": "stateful",
+                "invocation": {
+                    "kind": "state_passing",
+                    key: f"{pkg}.__default",
+                    "method": name,
+                    "state_type": state_type,
+                    "state_parameter": "state",
+                    "state_result": "nextState",
+                    "initializer": {
+                        key: f"{pkg}.__default",
+                        "method": "InitLedger",
+                        "parameters": [
+                            {
+                                "name": "openingCents",
+                                "witness_type": "int",
+                                tkey: "java.math.BigInteger" if is_jvm else "System.Numerics.BigInteger",
+                                "range": {"min": 0, "max": None},
+                            }
+                        ],
+                        "pre_check_method": "preInitLedger",
+                        "post_check_method": "postInitLedger",
+                    },
+                },
+                "numeric_semantics": "BigInteger",
+                "parameters": [
+                    {"name": "state", "witness_type": "LedgerState", tkey: state_type, "range": None},
+                ],
+                "results": [
+                    {"name": "nextState", "witness_type": "LedgerState", tkey: state_type, "range": None},
+                ],
+                "return_shape": "single",
+                rkey: state_type,
+                "contracts": {
+                    "pre_check_method": f"pre{name}",
+                    "post_check_method": f"post{name}",
+                    "preconditions": [],
+                    "postconditions": [],
+                },
+                "spec_lock_status": "locked",
+                "locked_spec_hash": "a" * 64,
+                "spec_hash": "a" * 64,
+                "impl_hash": "b" * 64,
+            }
+
+        # Multiple functions sharing the exact same state_type must both validate.
+        for schema, is_jvm in ((jvm_schema, True), (dotnet_schema, False)):
+            base = {
+                "format_version": "1",
+                "bundle_name": "shared-state",
+                "bundle_version": "0.1.0",
+                "witness_version": "0.2.0",
+                "toolchain": (
+                    {"dafny": "4.11.0", "z3": "4.12.1", "toolchain_hash": "0" * 64, "java_release": 17}
+                    if is_jvm
+                    else {"dafny": "4.11.0", "z3": "4.12.1", "toolchain_hash": "0" * 64, "dotnet_tfm": "net8.0"}
+                ),
+                ("code_jar" if is_jvm else "code_dll"): {
+                    "filename": "code.jar" if is_jvm else "code.dll",
+                    "sha256": "c" * 64,
+                    "size_bytes": 100,
+                    "dependencies": [],
+                    "bundled_runtime": (
+                        {"package": "dafny", "class_count": 10}
+                        if is_jvm
+                        else {"namespaces": ["Dafny", "_System"], "type_count": 10}
+                    ),
+                },
+                "exports": ["Deposit", "Withdraw"],
+                "spec_hash": "d" * 64,
+                "proof_certificate_id": "e" * 64,
+                "triage_file": None,
+                "attestations": (
+                    {
+                        "no_io": True,
+                        "no_clock": True,
+                        "no_threads": True,
+                        "no_random": True,
+                        "verified_by": "scan",
+                        "scanned_classes": 12,
+                        "violations": [],
+                    }
+                    if is_jvm
+                    else {
+                        "no_io": True,
+                        "no_clock": True,
+                        "no_threads": True,
+                        "no_random": True,
+                        "verified_by": "scan",
+                        "scanned_types": 12,
+                        "violations": [],
+                    }
+                ),
+                "datatypes": [],
+                "functions": [_make_fn("Deposit", is_jvm), _make_fn("Withdraw", is_jvm)],
+            }
+            if not is_jvm:
+                base["runtime"] = "dotnet"
+            _assert_valid_schema_doc(base, schema)
+
+            # Removing initializer from a state_passing invocation must fail schema validation.
+            broken = copy.deepcopy(base)
+            del broken["functions"][0]["invocation"]["initializer"]
+            with self.assertRaises(Exception):
+                _assert_valid_schema_doc(broken, schema)
 
 
 class TestBundleScannerAndTriage(unittest.TestCase):
@@ -332,7 +464,7 @@ class TestLiveJvmBundleEndToEnd(unittest.TestCase):
                 )
             )
 
-            inputs = [SPLIT_PAYMENT_DFY, enum_dfy, rec_dfy, sum_dfy, tup_dfy]
+            inputs = [SPLIT_PAYMENT_DFY, enum_dfy, rec_dfy, sum_dfy, tup_dfy, POST_LEDGER_DFY]
             bundle_dir_1 = tmp_path / "bundle_1"
             r1 = build_jvm_bundle(
                 inputs,
@@ -380,7 +512,7 @@ class TestLiveJvmBundleEndToEnd(unittest.TestCase):
             self.assertEqual(ver.manifest["format_version"], BUNDLE_FORMAT_VERSION)
             self.assertEqual(
                 ver.manifest["exports"],
-                ["SplitPayment", "TransitionOrder", "SwapPairSeq", "SafeDivide", "PostTransaction"],
+                ["SplitPayment", "TransitionOrder", "SwapPairSeq", "SafeDivide", "PostTransaction", "PostLedger"],
             )
             self.assertEqual(ver.manifest["code_jar"]["dependencies"], [])
             self.assertEqual(ver.manifest["code_jar"]["bundled_runtime"]["package"], "dafny")
@@ -427,6 +559,23 @@ class TestLiveJvmBundleEndToEnd(unittest.TestCase):
             self.assertEqual(pt["parameters"][0]["range"], {"min": None, "max": None})
             self.assertEqual(pt["contracts"]["pre_check_method"], "prePostTransaction")
             self.assertEqual(pt["contracts"]["post_check_method"], "postPostTransaction")
+
+            pl = by_name["PostLedger"]
+            self.assertEqual(pl["verdict"], "VERIFIED")
+            self.assertEqual(pl["purity"], "stateful")
+            self.assertEqual(pl["spec_lock_status"], "locked")
+            self.assertIsNotNone(pl["locked_spec_hash"])
+            self.assertEqual(pl["invocation"]["kind"], "state_passing")
+            self.assertEqual(pl["invocation"]["state_type"], "witness.bundle.post_ledger.LedgerState")
+            self.assertEqual(pl["invocation"]["state_parameter"], "state")
+            self.assertEqual(pl["invocation"]["state_result"], "nextState")
+            self.assertEqual(pl["invocation"]["initializer"]["method"], "InitLedger")
+            self.assertEqual(pl["invocation"]["initializer"]["parameters"][0]["range"], {"min": 0, "max": None})
+            self.assertEqual(pl["invocation"]["initializer"]["pre_check_method"], "preInitLedger")
+            self.assertEqual(pl["invocation"]["initializer"]["post_check_method"], "postInitLedger")
+            self.assertEqual([r["name"] for r in pl["results"]], ["nextState", "accepted", "balanceCents"])
+            dt_names_in_manifest = {dt["name"] for dt in ver.manifest["datatypes"]}
+            self.assertIn("LedgerState", dt_names_in_manifest)
 
             # Live Pure-Java 17+ Consumer Test:
             # Verify Sigstore v0.3 `bundle.sigstore.json` (DSSEv1 PAE Ed25519 + in-toto subjects)
@@ -554,6 +703,53 @@ public class ConsumerCheck {
       // Corrupted tuple result must fail postPostTransaction:
       Object badTup = tup2Cls.getConstructor(Object.class, Object.class).newInstance(Boolean.TRUE, BigInteger.valueOf(9999));
       assert Boolean.FALSE.equals(postPt.invoke(null, BigInteger.valueOf(-500), BigInteger.valueOf(2000), badTup));
+
+      // Stateful state_passing flow on PostLedger + InitLedger:
+      Class<?> plCls = Class.forName("witness.bundle.post_ledger.__default", true, loader);
+      Class<?> stateCls = Class.forName("witness.bundle.post_ledger.LedgerState", true, loader);
+      Class<?> tup3Cls = Class.forName("dafny.Tuple3", true, loader);
+      Method preInit = plCls.getMethod("preInitLedger", BigInteger.class);
+      Method initLedger = plCls.getMethod("InitLedger", BigInteger.class);
+      Method postInit = plCls.getMethod("postInitLedger", BigInteger.class, stateCls);
+      Method preLedger = plCls.getMethod("prePostLedger", stateCls, BigInteger.class);
+      Method postLedger = plCls.getMethod("PostLedger", stateCls, BigInteger.class);
+      Method postCheckLedger = plCls.getMethod("postPostLedger", stateCls, BigInteger.class, tup3Cls);
+
+      assert Boolean.FALSE.equals(preInit.invoke(null, BigInteger.valueOf(-1)));
+      assert Boolean.TRUE.equals(preInit.invoke(null, BigInteger.valueOf(1000)));
+      Object state0 = initLedger.invoke(null, BigInteger.valueOf(1000));
+      assert Boolean.TRUE.equals(postInit.invoke(null, BigInteger.valueOf(1000), state0));
+
+      // Row precondition fails on 0; state remains state0.
+      assert Boolean.FALSE.equals(preLedger.invoke(null, state0, BigInteger.ZERO));
+
+      // Row 1: withdrawal (-2001) triggers $10 penalty -> balance -2001, txCount 1
+      assert Boolean.TRUE.equals(preLedger.invoke(null, state0, BigInteger.valueOf(-2001)));
+      Object r1Tup = postLedger.invoke(null, state0, BigInteger.valueOf(-2001));
+      Object state1 = r1Tup.getClass().getMethod("dtor__0").invoke(r1Tup);
+      assert Boolean.TRUE.equals(r1Tup.getClass().getMethod("dtor__1").invoke(r1Tup));
+      assert BigInteger.valueOf(-2001).equals(r1Tup.getClass().getMethod("dtor__2").invoke(r1Tup));
+      assert Boolean.TRUE.equals(postCheckLedger.invoke(null, state0, BigInteger.valueOf(-2001), r1Tup));
+
+      // Row 2: deposit (2500) -> balance 499, txCount 2
+      Object r2Tup = postLedger.invoke(null, state1, BigInteger.valueOf(2500));
+      Object state2 = r2Tup.getClass().getMethod("dtor__0").invoke(r2Tup);
+      assert Boolean.TRUE.equals(r2Tup.getClass().getMethod("dtor__1").invoke(r2Tup));
+      assert BigInteger.valueOf(499).equals(r2Tup.getClass().getMethod("dtor__2").invoke(r2Tup));
+      assert Boolean.TRUE.equals(postCheckLedger.invoke(null, state1, BigInteger.valueOf(2500), r2Tup));
+
+      // Row 3: overdraft limit (-4000) -> rejected, state unchanged (state3.equals(state2))
+      Object r3Tup = postLedger.invoke(null, state2, BigInteger.valueOf(-4000));
+      Object state3 = r3Tup.getClass().getMethod("dtor__0").invoke(r3Tup);
+      assert Boolean.FALSE.equals(r3Tup.getClass().getMethod("dtor__1").invoke(r3Tup));
+      assert BigInteger.valueOf(499).equals(r3Tup.getClass().getMethod("dtor__2").invoke(r3Tup));
+      assert state2.equals(state3);
+      assert Boolean.TRUE.equals(postCheckLedger.invoke(null, state2, BigInteger.valueOf(-4000), r3Tup));
+
+      // Corrupted state_passing result fails postPostLedger:
+      Object badLedger = tup3Cls.getConstructor(Object.class, Object.class, Object.class)
+          .newInstance(state1, Boolean.TRUE, BigInteger.valueOf(9999));
+      assert Boolean.FALSE.equals(postCheckLedger.invoke(null, state1, BigInteger.valueOf(2500), badLedger));
     }
     System.out.println("BUNDLE_JAVA_OK");
   }
@@ -686,7 +882,7 @@ class TestLiveDotnetBundleEndToEnd(unittest.TestCase):
                 )
             )
 
-            inputs = [SPLIT_PAYMENT_DFY, pt_dfy]
+            inputs = [SPLIT_PAYMENT_DFY, pt_dfy, POST_LEDGER_DFY]
             b1 = tmp_path / "dotnet_b1"
             r1 = build_dotnet_bundle(
                 inputs,
@@ -723,6 +919,14 @@ class TestLiveDotnetBundleEndToEnd(unittest.TestCase):
             self.assertEqual(pt["return_shape"], "out_params")
             self.assertEqual(pt["clr_return_type"], "System.Void")
             self.assertEqual([r["name"] for r in pt["results"]], ["accepted", "newBalance"])
+
+            pl = by_name["PostLedger"]
+            self.assertEqual(pl["purity"], "stateful")
+            self.assertEqual(pl["invocation"]["kind"], "state_passing")
+            self.assertEqual(pl["invocation"]["state_type"], "Witness.Bundle.PostLedger.LedgerState")
+            self.assertEqual(pl["invocation"]["initializer"]["method"], "InitLedger")
+            self.assertEqual(pl["invocation"]["initializer"]["pre_check_method"], "preInitLedger")
+            self.assertEqual(pl["invocation"]["initializer"]["post_check_method"], "postInitLedger")
 
             # Pure zero-NuGet .NET host: verify Sigstore v0.3 ECDSA P-256 DSSE + load code.dll via AssemblyLoadContext
             cdir = tmp_path / "consumer_cs"
@@ -796,6 +1000,30 @@ if (!(bool)ptType.GetMethod("postPostTransaction")!.Invoke(null, new object?[] {
   throw new Exception("postPostTransaction failed on valid result");
 if ((bool)ptType.GetMethod("postPostTransaction")!.Invoke(null, new object?[] { new BigInteger(-500), new BigInteger(2000), true, new BigInteger(9999) })!)
   throw new Exception("postPostTransaction accepted corrupted result");
+
+Type plType = asm.GetType("Witness.Bundle.PostLedger.__default", throwOnError: true)!;
+if ((bool)plType.GetMethod("preInitLedger")!.Invoke(null, new object[] { new BigInteger(-1) })!)
+  throw new Exception("preInitLedger should reject negative opening balance");
+object state0 = plType.GetMethod("InitLedger")!.Invoke(null, new object[] { new BigInteger(1000) })!;
+if (!(bool)plType.GetMethod("postInitLedger")!.Invoke(null, new object[] { new BigInteger(1000), state0 })!)
+  throw new Exception("postInitLedger failed");
+if ((bool)plType.GetMethod("prePostLedger")!.Invoke(null, new object?[] { state0, new BigInteger(0) })!)
+  throw new Exception("prePostLedger should reject 0 amount");
+
+object?[] plArgs1 = new object?[] { state0, new BigInteger(-2001), null, null, null };
+plType.GetMethod("PostLedger")!.Invoke(null, plArgs1);
+if (!(bool)plArgs1[3]! || (BigInteger)plArgs1[4]! != new BigInteger(-2001))
+  throw new Exception("Unexpected PostLedger row 1 output");
+if (!(bool)plType.GetMethod("postPostLedger")!.Invoke(null, new object?[] { state0, new BigInteger(-2001), plArgs1[2], plArgs1[3], plArgs1[4] })!)
+  throw new Exception("postPostLedger failed on row 1");
+
+object state1 = plArgs1[2]!;
+object?[] plArgs2 = new object?[] { state1, new BigInteger(2500), null, null, null };
+plType.GetMethod("PostLedger")!.Invoke(null, plArgs2);
+if (!(bool)plArgs2[3]! || (BigInteger)plArgs2[4]! != new BigInteger(499))
+  throw new Exception("Unexpected PostLedger row 2 output");
+if ((bool)plType.GetMethod("postPostLedger")!.Invoke(null, new object?[] { state1, new BigInteger(2500), state1, true, new BigInteger(9999) })!)
+  throw new Exception("postPostLedger accepted corrupted result");
 
 Console.WriteLine("BUNDLE_DOTNET_OK");
 """
