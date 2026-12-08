@@ -99,6 +99,27 @@ class BundleVerifyResult:
     attestations: dict[str, Any] | None = None
 
 
+def _extract_locked_spec_audit_meta(locked_path: Path) -> dict[str, Any]:
+    """Extract optional plain-English requirement & confirmation transcript from `.locked.json`."""
+    try:
+        data = json.loads(locked_path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    meta: dict[str, Any] = {}
+    if isinstance(data.get("requirement"), str) and data["requirement"].strip():
+        meta["requirement"] = data["requirement"]
+    if isinstance(data.get("confirmed_at"), str) and data["confirmed_at"].strip():
+        meta["confirmed_at"] = data["confirmed_at"]
+    if isinstance(data.get("confirmed_by"), str) and data["confirmed_by"].strip():
+        meta["confirmed_by"] = data["confirmed_by"]
+    confirmations = data.get("confirmations")
+    if isinstance(confirmations, list) and confirmations:
+        meta["confirmations"] = [c for c in confirmations if isinstance(c, dict)]
+    return meta
+
+
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -1042,9 +1063,11 @@ def attest_build_result(
         locked_spec_hash: str | None = _sha256_file(locked_cand)
         spec_hash = locked_spec_hash
         spec_lock_status = "locked"
+        audit_meta = _extract_locked_spec_audit_meta(locked_cand)
     else:
         locked_spec_hash = None
         spec_lock_status = "inline"
+        audit_meta = {}
         spec_hash = _sha256_bytes(
             json.dumps(
                 {
@@ -1079,6 +1102,7 @@ def attest_build_result(
         "impl_hash": impl_hash,
         "proof_certificate_id": proof_cert_id,
         "toolchain": toolchain_info,
+        **audit_meta,
     }
     sig_obj = _sign_in_toto_dsse(
         key_path,
@@ -1427,6 +1451,7 @@ def build_jvm_bundle(
                 locked_spec_hash: str | None = _sha256_file(locked_cand)
                 spec_hash = locked_spec_hash
                 spec_lock_status = "locked"
+                audit_meta = _extract_locked_spec_audit_meta(locked_cand)
             else:
                 if require_locked_specs:
                     return BundleResult(
@@ -1436,6 +1461,7 @@ def build_jvm_bundle(
                     )
                 locked_spec_hash = None
                 spec_lock_status = "inline"
+                audit_meta = {}
 
             impl_hash = _sha256_file(dfy_path)
             spec_hashes.append(f"{sig.method_name}:{spec_hash}")
@@ -1616,6 +1642,7 @@ def build_jvm_bundle(
                     "locked_spec_hash": locked_spec_hash,
                     "spec_hash": spec_hash,
                     "impl_hash": impl_hash,
+                    **audit_meta,
                 }
             )
 
@@ -2194,6 +2221,7 @@ def build_dotnet_bundle(
                 locked_spec_hash: str | None = _sha256_file(locked_cand)
                 spec_hash = locked_spec_hash
                 spec_lock_status = "locked"
+                audit_meta = _extract_locked_spec_audit_meta(locked_cand)
             else:
                 if require_locked_specs:
                     return BundleResult(
@@ -2204,6 +2232,7 @@ def build_dotnet_bundle(
                     )
                 locked_spec_hash = None
                 spec_lock_status = "inline"
+                audit_meta = {}
 
             impl_hash = _sha256_file(dfy_path)
             spec_hashes.append(f"{sig.method_name}:{spec_hash}")
@@ -2372,6 +2401,7 @@ def build_dotnet_bundle(
                     "locked_spec_hash": locked_spec_hash,
                     "spec_hash": spec_hash,
                     "impl_hash": impl_hash,
+                    **audit_meta,
                 }
             )
 

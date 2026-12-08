@@ -5,7 +5,43 @@
   "spec_text": "datatype LedgerState = LedgerState(balanceCents: int, txCount: nat)\n\nmethod InitLedger(openingCents: int) returns (state: LedgerState)\n  requires openingCents >= 0\n  ensures state == LedgerState(openingCents, 0)\n{\n  // implementation goes here -- stage [6], not this stage\n}\n\nmethod PostLedger(state: LedgerState, amountCents: int) returns (nextState: LedgerState, accepted: bool, balanceCents: int)\n  requires amountCents != 0\n  ensures amountCents > 0 ==> accepted && nextState == LedgerState(state.balanceCents + amountCents, state.txCount + 1) && balanceCents == state.balanceCents + amountCents\n  ensures amountCents < 0 && state.balanceCents + amountCents < -1500 ==> !accepted && nextState == state && balanceCents == state.balanceCents\n  ensures amountCents < 0 && state.balanceCents + amountCents >= -1500 && state.balanceCents + amountCents < -1000 ==> accepted && nextState == LedgerState(state.balanceCents + amountCents - 1000, state.txCount + 1) && balanceCents == state.balanceCents + amountCents - 1000\n  ensures amountCents < 0 && state.balanceCents + amountCents >= -1000 ==> accepted && nextState == LedgerState(state.balanceCents + amountCents, state.txCount + 1) && balanceCents == state.balanceCents + amountCents\n  ensures state.balanceCents >= -2500 ==> nextState.balanceCents >= -2500 && balanceCents >= -2500\n{\n  // implementation goes here -- stage [6], not this stage\n}",
   "content_hash": "e4dcb9c1eb6888e690fd4a08d3fad250ea89b689c7a40a50d2afc7d2d9e6a459",
   "confirmed_at": "2026-12-08T03:48:00+00:00",
+  "confirmed_by": "kevin@obsvra.com (Policy Owner)",
   "finding_count": 3,
+  "confirmations": [
+    {
+      "inputs": {
+        "state": "LedgerState(balanceCents=1000, txCount=0)",
+        "amountCents": -3000
+      },
+      "output": "(LedgerState(balanceCents=1000, txCount=0), false, 1000)",
+      "human_concern": "A -$30.00 withdrawal from a $10.00 balance lands at -$20.00 pre-fee, which with the $10.00 overdraft penalty would drop to -$30.00 (-3000 cents). Treat -$25.00 as a fee-inclusive floor and reject it unchanged?",
+      "category": "edge_case",
+      "accepted": true,
+      "note": "Confirmed policy decision: -$25 (-2500 cents) is a hard fee-inclusive balance floor."
+    },
+    {
+      "inputs": {
+        "state": "LedgerState(balanceCents=1000, txCount=0)",
+        "amountCents": -2001
+      },
+      "output": "(LedgerState(balanceCents=-2001, txCount=1), true, -2001)",
+      "human_concern": "A -$20.01 withdrawal from $10.00 leaves -$10.01 pre-fee (within [-1500, -1000)) and triggers the $10.00 penalty to -2001 cents, incrementing txCount.",
+      "category": "boundary",
+      "accepted": true,
+      "note": "Fee applies below -$10.00 pre-fee and keeps balance above -2500."
+    },
+    {
+      "inputs": {
+        "state": "LedgerState(balanceCents=-500, txCount=1)",
+        "amountCents": 2000
+      },
+      "output": "(LedgerState(balanceCents=1500, txCount=2), true, 1500)",
+      "human_concern": "Depositing +$20.00 into an overdrawn -$5.00 account brings the balance to +$15.00 without penalty or lockouts.",
+      "category": "overdrawn_deposit",
+      "accepted": true,
+      "note": "Positive deposits must always succeed on overdrawn accounts."
+    }
+  ],
   "depends_on": [],
   "draft_spec": {
     "method_name": "PostLedger",

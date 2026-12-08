@@ -58,6 +58,7 @@ from witness.repo_verify import (
     render_text_summary,
     verify_repo,
 )
+from witness.statement import SUPPORTED_STATEMENT_FORMATS, generate_statement
 from witness.syntax_gate import DEFAULT_MAX_DRAFT_ATTEMPTS
 from witness.testgen import SUPPORTED_TESTGEN_MODES, generate_boundary_tests
 from witness.timing import RunTimer
@@ -299,6 +300,42 @@ def bundle_verify_command(
     print(f"  Functions ({len(fns)}): {', '.join(fns)}")
     print(f"  {code_label:16s} {code_sha}")
     print(f"  proof_cert_id:    {res.manifest.get('proof_certificate_id')}")
+    return 0
+
+
+def statement_command(
+    target: Path,
+    *,
+    public_key: Path | None = None,
+    output_format: str = "html",
+    out_path: Path | None = None,
+    allow_unsigned: bool = False,
+) -> int:
+    target_p = Path(target)
+    resolved_out = out_path
+    if resolved_out is None and output_format.strip().lower() == "html":
+        if target_p.is_dir():
+            resolved_out = target_p / "witness-statement.html"
+        else:
+            resolved_out = Path(f"{target_p}.statement.html")
+
+    res = generate_statement(
+        target_p,
+        public_key=public_key,
+        output_format=output_format,
+        out_path=resolved_out,
+        allow_unsigned=allow_unsigned,
+    )
+    if not res.success:
+        for err in res.errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    for warn in res.warnings:
+        print(f"WARNING: {warn}", file=sys.stderr)
+    if res.out_path is not None:
+        print(f"WROTE STATEMENT [{res.verification_status}]: {res.out_path}")
+    else:
+        print(res.content, end="")
     return 0
 
 
@@ -627,6 +664,16 @@ def main(argv: list[str] | None = None) -> int:
     bundle_verify_parser.add_argument("--public-key", dest="public_key", type=Path, default=None, help="Pinned Ed25519 public key PEM")
     bundle_verify_parser.add_argument("--allow-unsigned", action="store_true")
 
+    statement_parser = subparsers.add_parser(
+        "statement",
+        help="Generate a one-page Paper audit memo (HTML or Markdown) from a verified bundle or build attestation",
+    )
+    statement_parser.add_argument("target", type=Path, help="Bundle directory or *.sigstore.json build attestation")
+    statement_parser.add_argument("--public-key", dest="public_key", type=Path, default=None, help="Pinned public key PEM")
+    statement_parser.add_argument("--format", dest="output_format", choices=SUPPORTED_STATEMENT_FORMATS, default="html")
+    statement_parser.add_argument("--out", dest="out_path", type=Path, default=None, help="Output file path")
+    statement_parser.add_argument("--allow-unsigned", action="store_true", help="Allow generating statement for unsigned local dev bundles")
+
     ui_parser = subparsers.add_parser(
         "ui", help="Launch the lightweight local web UI for adversarial interviews & repo verification"
     )
@@ -665,6 +712,14 @@ def main(argv: list[str] | None = None) -> int:
         return bundle_verify_command(
             args.bundle_dir,
             public_key=args.public_key,
+            allow_unsigned=args.allow_unsigned,
+        )
+    if args.command == "statement":
+        return statement_command(
+            args.target,
+            public_key=args.public_key,
+            output_format=args.output_format,
+            out_path=args.out_path,
             allow_unsigned=args.allow_unsigned,
         )
     if args.command == "attest-verify":

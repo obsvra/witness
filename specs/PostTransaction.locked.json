@@ -5,7 +5,43 @@
   "spec_text": "method PostTransaction(balanceCents: int, transactionCents: int) returns (accepted: bool, newBalance: int)\n  ensures transactionCents >= 0 ==> accepted && newBalance == balanceCents + transactionCents\n  ensures transactionCents < 0 && balanceCents + transactionCents < -1500 ==> !accepted && newBalance == balanceCents\n  ensures transactionCents < 0 && balanceCents + transactionCents >= -1500 && balanceCents + transactionCents < -1000 ==> accepted && newBalance == balanceCents + transactionCents - 1000\n  ensures transactionCents < 0 && balanceCents + transactionCents >= -1000 ==> accepted && newBalance == balanceCents + transactionCents\n  ensures balanceCents >= -2500 ==> newBalance >= -2500\n{\n  // implementation goes here -- stage [6], not this stage\n}",
   "content_hash": "8989378335d9c1ef5618ad7fedb1deba9a8ea6a48a733bf881bc340730c51df5",
   "confirmed_at": "2026-12-08T02:47:00+00:00",
+  "confirmed_by": "kevin@obsvra.com (Policy Owner)",
   "finding_count": 3,
+  "confirmations": [
+    {
+      "inputs": {
+        "balanceCents": 1000,
+        "transactionCents": -3000
+      },
+      "output": "(false, 1000)",
+      "human_concern": "A -$30.00 debit from $10.00 leaves -$20.00 pre-fee, which after the $10.00 penalty would reach -$30.00 (-3000 cents). Treat -$25.00 as a fee-inclusive floor and reject unchanged?",
+      "category": "edge_case",
+      "accepted": true,
+      "note": "Confirmed policy decision: -$25 (-2500 cents) is a fee-inclusive floor."
+    },
+    {
+      "inputs": {
+        "balanceCents": 1000,
+        "transactionCents": -2001
+      },
+      "output": "(true, -2001)",
+      "human_concern": "A -$20.01 debit from $10.00 leaves -$10.01 pre-fee and applies the $10.00 overdraft penalty, ending at -$20.01 (-2001 cents).",
+      "category": "boundary",
+      "accepted": true,
+      "note": null
+    },
+    {
+      "inputs": {
+        "balanceCents": -500,
+        "transactionCents": 2000
+      },
+      "output": "(true, 1500)",
+      "human_concern": "Posting a +$20.00 deposit to an overdrawn -$5.00 account must succeed and bring newBalance to +$15.00.",
+      "category": "overdrawn_deposit",
+      "accepted": true,
+      "note": "Allow deposits to overdrawn accounts."
+    }
+  ],
   "depends_on": [],
   "draft_spec": {
     "method_name": "PostTransaction",

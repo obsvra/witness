@@ -211,7 +211,11 @@ witness bundle-verify dist/bundles/payments-dotnet --public-key dotnet.pub.pem
 witness build src/post_transaction.dfy --target py --out dist/verified --signing-key jvm.pem
 witness attest-verify dist/verified/post_transaction.py.sigstore.json --public-key jvm.pub.pem
 
-# 5. Offline Sigstore `cosign` verification (CI-tested for all three above)
+# 5. Generate a one-page print-ready Witness Statement audit memo (HTML or Markdown)
+witness statement dist/bundles/payments-jvm --public-key jvm.pub.pem --out dist/bundles/payments-jvm/witness-statement.html
+witness statement dist/verified/post_transaction.py.sigstore.json --public-key jvm.pub.pem --format md
+
+# 6. Offline Sigstore `cosign` verification (CI-tested for all three above)
 cosign verify-blob-attestation dist/bundles/payments-jvm/code.jar \
   --bundle dist/bundles/payments-jvm/bundle.sigstore.json \
   --key jvm.pub.pem --new-bundle-format --insecure-ignore-tlog \

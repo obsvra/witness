@@ -24,6 +24,7 @@ import json
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from witness.confirm import ConfirmationResult
 from witness.draft import DraftSpec
@@ -63,6 +64,8 @@ class LockedSpec:
     finding_count: int
     depends_on: list[str] = field(default_factory=list)
     draft_spec: dict | None = None
+    confirmed_by: str | None = None
+    confirmations: list[dict[str, Any]] = field(default_factory=list)
 
 
 def lock_spec(
@@ -71,6 +74,7 @@ def lock_spec(
     confirmation: ConfirmationResult,
     backend: str = "dafny",
     depends_on: list[str] | None = None,
+    confirmed_by: str | None = None,
 ) -> LockedSpec:
     """Package a confirmed spec into a hashed, lockable artifact.
 
@@ -87,6 +91,17 @@ def lock_spec(
 
     spec_text = lower_to_whyml(spec) if backend == "whyml" else lower_to_dafny(spec)
     content_hash = hashlib.sha256(spec_text.encode()).hexdigest()
+    confirmations = [
+        {
+            "inputs": dict(d.finding.inputs),
+            "output": d.finding.output,
+            "human_concern": d.finding.human_concern,
+            "category": d.finding.category,
+            "accepted": d.accepted,
+            "note": d.note,
+        }
+        for d in confirmation.decisions
+    ]
 
     return LockedSpec(
         method_name=spec.method_name,
@@ -98,6 +113,8 @@ def lock_spec(
         finding_count=len(confirmation.decisions),
         depends_on=depends_on or [],
         draft_spec=asdict(spec),
+        confirmed_by=confirmed_by,
+        confirmations=confirmations,
     )
 
 
@@ -114,6 +131,8 @@ def load_locked_spec(path: Path) -> LockedSpec:
         finding_count=data["finding_count"],
         depends_on=list(data.get("depends_on", [])),
         draft_spec=data.get("draft_spec"),
+        confirmed_by=data.get("confirmed_by"),
+        confirmations=list(data.get("confirmations", [])),
     )
 
 
