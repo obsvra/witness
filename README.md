@@ -116,6 +116,7 @@ PostTransactionResult r = witness_post_transaction(1000, -2001); // r.item_0 == 
 | `witness verify <file.dfy> [--spec specs/<Name>.locked.json]` | Verifies with a content-addressed cache and disambiguates failures into `REFUTED` (concrete counterexample, exit `1`) vs. `UNKNOWN` (prover gap, exit `2`). |
 | `witness verify --all [--manifest witness.toml] [--format text\|markdown\|json]` | **Incremental repo/CI gate:** verifies all functions in topological order with `depgraph` transitive invalidation; unchanged functions hit cache in `0.00s` with zero LLM calls. |
 | `witness build <file.dfy> --target py\|js\|ts\|go\|cs\|rs\|java` | Anti-cheat check + full proof verification + idiomatic host-language package export. |
+| `witness bundle <files...> --out <dir> --signing-key <pem>` | Emits a signed **Verified JVM Bundle v1** (`code.jar` + `witness-manifest.json` + Ed25519 `code.jar.sig` + optional `triage.json`) with bytecode purity attestations and `pre_*`/`post_*` contract checkers — see [`docs/BUNDLE_FORMAT.md`](docs/BUNDLE_FORMAT.md). |
 | `witness testgen <file.dfy> [--mode Block\|Path\|InlinedBlock]` | Exports a standalone Dafny `{:test}` boundary test suite via `dafny generate-tests`. |
 
 ---

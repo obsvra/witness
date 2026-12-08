@@ -1,4 +1,4 @@
-"""Stage 0: Triage & Formalizable Core Isolation.
+"""Stage 0: Triage & Formalizable Core Isolation (Unit 6 / HANDOFF Stage 0).
 
 Prevents specification blowup on real-world multi-paragraph requirements by
 separating:
@@ -189,3 +189,29 @@ def format_triage_report(triage: TriageResult) -> str:
             lines.append(f"     Boundary:         {s.boundary_contract}")
             lines.append(f"     Why excluded:     {s.rationale}")
     return "\n".join(lines)
+
+
+def triage_result_to_dict(triage: TriageResult) -> dict[str, Any]:
+    """Serialize a Stage 0 `TriageResult` into a tool-neutral JSON object (`triage.json`)."""
+    return {
+        "format_version": "1",
+        "original_requirement": triage.original_requirement,
+        "verifiable_core": [
+            {
+                "name": c.name,
+                "summary": c.summary,
+                "requirement": c.requirement,
+                "rationale": c.rationale,
+            }
+            for c in triage.verifiable_core
+        ],
+        "unprovable_requirements": [
+            {
+                "name": s.name,
+                "summary": s.summary,
+                "boundary_contract": s.boundary_contract,
+                "rationale": s.rationale,
+            }
+            for s in triage.effectful_shell
+        ],
+    }

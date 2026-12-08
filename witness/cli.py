@@ -28,12 +28,14 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import tempfile
 from pathlib import Path
 
 from witness.build import SUPPORTED_TARGETS, build_verified
+from witness.bundle import build_jvm_bundle, generate_signing_keypair, verify_jvm_bundle
 from witness.cache import CacheEntry, get_or_verify
 from witness.converge import DEFAULT_MAX_ROUNDS, converge_spec
 from witness.envfile import load_env
@@ -51,7 +53,7 @@ from witness.repo_verify import (
 from witness.syntax_gate import DEFAULT_MAX_DRAFT_ATTEMPTS
 from witness.testgen import SUPPORTED_TESTGEN_MODES, generate_boundary_tests
 from witness.timing import RunTimer
-from witness.triage import format_triage_report, triage_requirement
+from witness.triage import format_triage_report, triage_requirement, triage_result_to_dict
 from witness.ui import DEFAULT_HOST, DEFAULT_PORT, serve_ui
 
 DEFAULT_SRC_DIR = Path(__file__).resolve().parent.parent / "src"
@@ -171,12 +173,92 @@ def build_command(
     return 0
 
 
-def triage_command(requirement: str, provider: str | None = None) -> int:
+def triage_command(requirement: str, provider: str | None = None, out_path: Path | None = None) -> int:
     print("Stage [0]: separating verifiable core logic from effectful shell...")
     triage = triage_requirement(requirement, provider=provider)
     print()
     print(format_triage_report(triage))
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(triage_result_to_dict(triage), indent=2) + "\n")
+        print(f"\nWrote triage report: {out_path}")
     return 0 if triage.formalizable else 1
+
+
+def keygen_command(private_out: Path, public_out: Path) -> int:
+    generate_signing_keypair(private_out, public_out)
+    print(f"Generated Ed25519 signing keypair:")
+    print(f"  Private key (keep secret): {private_out}")
+    print(f"  Public key  (share/pin):   {public_out}")
+    return 0
+
+
+def bundle_command(
+    dfy_paths: list[Path],
+    *,
+    manifest_path: Path | None = None,
+    out_dir: Path,
+    bundle_name: str = "witness-bundle",
+    bundle_version: str = "0.1.0",
+    signing_key: Path | None = None,
+    allow_unsigned: bool = False,
+    triage_path: Path | None = None,
+) -> int:
+    inputs = list(dfy_paths)
+    if manifest_path is not None or not inputs:
+        target_manifest = manifest_path or discover_manifest(Path.cwd())
+        if target_manifest is None:
+            print("BUNDLE FAILED: pass one or more .dfy files or run in a directory with witness.toml.")
+            return 2
+        repo_manifest = load_manifest(target_manifest)
+        for fn in repo_manifest.functions:
+            if fn.impl_path not in inputs:
+                inputs.append(fn.impl_path)
+
+    res = build_jvm_bundle(
+        inputs,
+        out_dir=out_dir,
+        bundle_name=bundle_name,
+        bundle_version=bundle_version,
+        signing_key=signing_key,
+        allow_unsigned=allow_unsigned,
+        triage_path=triage_path,
+    )
+    if not res.success:
+        print(f"BUNDLE FAILED: {res.error}")
+        return 1
+
+    print(f"VERIFIED & BUNDLED ({len(res.functions)} function(s)): {res.bundle_dir}")
+    print(f"  code.jar:              {res.code_jar_path} (sha256:{res.code_jar_sha256})")
+    print(f"  witness-manifest.json: {res.manifest_path} (sha256:{res.manifest_sha256})")
+    if res.sig_path is not None:
+        print(f"  code.jar.sig:          {res.sig_path}")
+    if res.triage_path is not None:
+        print(f"  triage.json:           {res.triage_path}")
+    print(f"  proof_certificate_id:  {res.proof_certificate_id}")
+    return 0
+
+
+def bundle_verify_command(
+    bundle_dir: Path,
+    *,
+    public_key: Path | None = None,
+    allow_unsigned: bool = False,
+) -> int:
+    res = verify_jvm_bundle(bundle_dir, public_key=public_key, allow_unsigned=allow_unsigned)
+    for w in res.warnings:
+        print(f"WARNING: {w}")
+    if not res.valid:
+        for err in res.errors:
+            print(f"INVALID: {err}")
+        return 1
+    assert res.manifest is not None
+    fns = [f["name"] for f in res.manifest.get("functions", [])]
+    print(f"BUNDLE VALID: {bundle_dir} ({res.manifest.get('bundle_name')} v{res.manifest.get('bundle_version')})")
+    print(f"  Functions ({len(fns)}): {', '.join(fns)}")
+    print(f"  code.jar sha256:  {res.manifest.get('code_jar', {}).get('sha256')}")
+    print(f"  proof_cert_id:    {res.manifest.get('proof_certificate_id')}")
+    return 0
 
 
 def draft_command(
@@ -438,6 +520,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Override the LLM provider (default: inferred from stage 1 model/env)",
     )
+    triage_parser.add_argument(
+        "--out",
+        dest="out_path",
+        type=Path,
+        default=None,
+        help="Optional output path for JSON triage report (e.g., triage.json)",
+    )
 
     testgen_parser = subparsers.add_parser(
         "testgen", help="Export a standalone Dafny boundary test suite via `dafny generate-tests`"
@@ -454,6 +543,32 @@ def main(argv: list[str] | None = None) -> int:
     build_parser.add_argument("--target", choices=SUPPORTED_TARGETS, default="py")
     build_parser.add_argument("--out", dest="out_dir", type=Path, default=None)
     build_parser.add_argument("--method", dest="method_name", default=None)
+
+    keygen_parser = subparsers.add_parser(
+        "keygen", help="Generate an Ed25519 keypair for signing Witness JVM bundles"
+    )
+    keygen_parser.add_argument("--out-private", dest="private_out", type=Path, default=Path("witness-signing-key.pem"))
+    keygen_parser.add_argument("--out-public", dest="public_out", type=Path, default=Path("witness-signing-pub.pem"))
+
+    bundle_parser = subparsers.add_parser(
+        "bundle",
+        help="Package unmodified Dafny-compiled JVM bytecode, manifest, attestations, and Ed25519 signature",
+    )
+    bundle_parser.add_argument("dfy_paths", nargs="*", type=Path)
+    bundle_parser.add_argument("--manifest", dest="manifest_path", type=Path, default=None, help="Read .dfy targets from witness.toml")
+    bundle_parser.add_argument("--out", dest="out_dir", type=Path, required=True, help="Output bundle directory")
+    bundle_parser.add_argument("--name", dest="bundle_name", default="witness-bundle")
+    bundle_parser.add_argument("--version", dest="bundle_version", default="0.1.0")
+    bundle_parser.add_argument("--signing-key", dest="signing_key", type=Path, default=None, help="PKCS#8 Ed25519 private key PEM")
+    bundle_parser.add_argument("--allow-unsigned", action="store_true", help="Emit bundle without code.jar.sig (local dev only)")
+    bundle_parser.add_argument("--triage", dest="triage_path", type=Path, default=None, help="Optional Stage 0 triage.json to include")
+
+    bundle_verify_parser = subparsers.add_parser(
+        "bundle-verify", help="Verify a Witness JVM bundle's hashes, bytecode purity scan, and Ed25519 signature"
+    )
+    bundle_verify_parser.add_argument("bundle_dir", type=Path)
+    bundle_verify_parser.add_argument("--public-key", dest="public_key", type=Path, default=None, help="Pinned Ed25519 public key PEM")
+    bundle_verify_parser.add_argument("--allow-unsigned", action="store_true")
 
     ui_parser = subparsers.add_parser(
         "ui", help="Launch the lightweight local web UI for adversarial interviews & repo verification"
@@ -473,7 +588,26 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         return verify_command(args.dfy_path, spec_path=args.spec_path)
     if args.command == "triage":
-        return triage_command(args.requirement, provider=args.provider)
+        return triage_command(args.requirement, provider=args.provider, out_path=args.out_path)
+    if args.command == "keygen":
+        return keygen_command(args.private_out, args.public_out)
+    if args.command == "bundle":
+        return bundle_command(
+            args.dfy_paths,
+            manifest_path=args.manifest_path,
+            out_dir=args.out_dir,
+            bundle_name=args.bundle_name,
+            bundle_version=args.bundle_version,
+            signing_key=args.signing_key,
+            allow_unsigned=args.allow_unsigned,
+            triage_path=args.triage_path,
+        )
+    if args.command == "bundle-verify":
+        return bundle_verify_command(
+            args.bundle_dir,
+            public_key=args.public_key,
+            allow_unsigned=args.allow_unsigned,
+        )
     if args.command == "testgen":
         return testgen_command(args.dfy_path, mode=args.mode, method_name=args.method_name, out_path=args.out_path)
     if args.command == "build":

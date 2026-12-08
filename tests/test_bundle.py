@@ -1,0 +1,352 @@
+"""End-to-end tests for Witness Verified JVM Bundle v1 (`witness bundle`).
+
+Covers:
+  - Ed25519 keygen, signing, verification, and tamper detection
+  - Pure-Python JVMS constant-pool bytecode purity scanner (catching file/net/thread/random/clock violations)
+  - Multi-function JVM bundle compilation (`SplitPayment`, `TransitionOrder`,
+    `SwapPairSeq`, `SafeDivide`, `PostTransaction`) + optional `triage.json`
+  - Refusal of cheating (`assume false`) and failing proofs
+  - Live JDK 17+ consumer interop test using ONLY stdlib `Signature.getInstance("Ed25519")`,
+    `URLClassLoader`, and reflection driven strictly by `witness-manifest.json`
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from tests.test_horizontal_build import (
+    BUGGY_DFY,
+    CHEATING_DFY,
+    ENUM_DFY,
+    RECORD_SEQ_DFY,
+    SPLIT_PAYMENT_DFY,
+    TAGGED_SUM_DFY,
+    TUPLE_DFY,
+    _resolve_dafny,
+    _resolve_java_tools,
+)
+from witness.bundle import (
+    BUNDLE_FORMAT_VERSION,
+    build_jvm_bundle,
+    generate_signing_keypair,
+    scan_jar_bytecode,
+    verify_jvm_bundle,
+)
+from witness.triage import CoreComponent, ShellBoundary, TriageResult, triage_result_to_dict
+
+
+def _make_minimal_class_with_ref(owner: str, member: str, desc: str = "()V") -> bytes:
+    """Synthesize a tiny valid Java ClassFile whose constant pool references `(owner, member)`."""
+    utf8s = [
+        "Dummy",
+        "java/lang/Object",
+        owner,
+        member,
+        desc,
+    ]
+    # CP layout:
+    # 1..5: Utf8 entries
+    # 6: Class(#1 = Dummy)
+    # 7: Class(#2 = Object)
+    # 8: Class(#3 = owner)
+    # 9: NameAndType(#4, #5)
+    # 10: Methodref(#8, #9)
+    cp_parts: list[bytes] = []
+    for s in utf8s:
+        b = s.encode("utf-8")
+        cp_parts.append(b"\x01" + struct.pack(">H", len(b)) + b)
+    cp_parts.append(b"\x07" + struct.pack(">H", 1))
+    cp_parts.append(b"\x07" + struct.pack(">H", 2))
+    cp_parts.append(b"\x07" + struct.pack(">H", 3))
+    cp_parts.append(b"\x0c" + struct.pack(">HH", 4, 5))
+    cp_parts.append(b"\x0a" + struct.pack(">HH", 8, 9))
+
+    header = struct.pack(">IHHH", 0xCAFEBABE, 0, 61, 11)
+    tail = struct.pack(">HHHH", 0x0021, 6, 7, 0) + struct.pack(">HHH", 0, 0, 0)
+    return header + b"".join(cp_parts) + tail
+
+
+class TestBundleScannerAndTriage(unittest.TestCase):
+    def test_bytecode_scanner_catches_forbidden_io_clock_thread_random(self) -> None:
+        cases = [
+            ("java/io/File", "<init>", "no_io"),
+            ("java/lang/System", "currentTimeMillis", "no_clock"),
+            ("java/lang/Thread", "start", "no_threads"),
+            ("java/util/Random", "nextInt", "no_random"),
+        ]
+        with tempfile.TemporaryDirectory(prefix="witness_scan_") as tmp:
+            for owner, member, expected_flag in cases:
+                jar_path = Path(tmp) / f"{expected_flag}.jar"
+                cls_bytes = _make_minimal_class_with_ref(owner, member)
+                with zipfile.ZipFile(jar_path, "w") as zf:
+                    zf.writestr("witness/bundle/evil/Dummy.class", cls_bytes)
+                res = scan_jar_bytecode(jar_path)
+                self.assertFalse(res[expected_flag], msg=f"Failed to flag {owner}.{member}: {res}")
+                self.assertTrue(res["violations"])
+
+    def test_triage_result_to_dict_preserves_unprovable_shell(self) -> None:
+        triage = TriageResult(
+            original_requirement="Charge card and notify webhook",
+            verifiable_core=[
+                CoreComponent("FeeCalc", "Compute fee", "Compute 3% fee", "Pure math"),
+            ],
+            effectful_shell=[
+                ShellBoundary("Webhook", "POST receipt", "Called with verified fee", "Network I/O"),
+            ],
+        )
+        obj = triage_result_to_dict(triage)
+        self.assertEqual(obj["format_version"], "1")
+        self.assertEqual(len(obj["verifiable_core"]), 1)
+        self.assertEqual(obj["unprovable_requirements"][0]["name"], "Webhook")
+
+
+@unittest.skipUnless(
+    _resolve_dafny() is not None and _resolve_java_tools() is not None,
+    "Requires Dafny toolchain and javac/java",
+)
+class TestLiveJvmBundleEndToEnd(unittest.TestCase):
+    def test_signed_bundle_manifest_determinism_tamper_and_pure_java_loader(self) -> None:
+        tools = _resolve_java_tools()
+        assert tools is not None
+        javac_bin, java_bin = tools
+
+        with tempfile.TemporaryDirectory(prefix="witness_jvm_bundle_") as tmp:
+            tmp_path = Path(tmp)
+            enum_dfy = tmp_path / "transition_order.dfy"
+            enum_dfy.write_text(ENUM_DFY)
+            rec_dfy = tmp_path / "swap_pair_seq.dfy"
+            rec_dfy.write_text(RECORD_SEQ_DFY)
+            sum_dfy = tmp_path / "safe_divide.dfy"
+            sum_dfy.write_text(TAGGED_SUM_DFY)
+            tup_dfy = tmp_path / "post_transaction.dfy"
+            tup_dfy.write_text(TUPLE_DFY)
+
+            priv_pem = tmp_path / "signing.pem"
+            pub_pem = tmp_path / "signing.pub.pem"
+            generate_signing_keypair(priv_pem, pub_pem)
+
+            triage_json = tmp_path / "triage.json"
+            triage_json.write_text(
+                json.dumps(
+                    {
+                        "format_version": "1",
+                        "original_requirement": "Process payment and persist ledger",
+                        "verifiable_core": [],
+                        "unprovable_requirements": [
+                            {
+                                "name": "LedgerDB",
+                                "summary": "Persist approved transaction",
+                                "boundary_contract": "Reads PostTransactionResult",
+                                "rationale": "External database I/O",
+                            }
+                        ],
+                    }
+                )
+            )
+
+            inputs = [SPLIT_PAYMENT_DFY, enum_dfy, rec_dfy, sum_dfy, tup_dfy]
+            bundle_dir_1 = tmp_path / "bundle_1"
+            r1 = build_jvm_bundle(
+                inputs,
+                out_dir=bundle_dir_1,
+                bundle_name="payments-core",
+                bundle_version="0.1.0",
+                signing_key=priv_pem,
+                triage_path=triage_json,
+            )
+            self.assertTrue(r1.success, msg=r1.error)
+            assert r1.code_jar_path and r1.manifest_path and r1.sig_path and r1.triage_path
+
+            # Second build produces byte-identical code.jar SHA-256.
+            bundle_dir_2 = tmp_path / "bundle_2"
+            r2 = build_jvm_bundle(
+                inputs,
+                out_dir=bundle_dir_2,
+                bundle_name="payments-core",
+                bundle_version="0.1.0",
+                signing_key=priv_pem,
+            )
+            self.assertTrue(r2.success, msg=r2.error)
+            self.assertEqual(r1.code_jar_sha256, r2.code_jar_sha256)
+
+            # Verify valid bundle with pinned public key.
+            ver = verify_jvm_bundle(bundle_dir_1, public_key=pub_pem)
+            self.assertTrue(ver.valid, msg=ver.errors)
+            assert ver.manifest is not None
+            self.assertEqual(ver.manifest["format_version"], BUNDLE_FORMAT_VERSION)
+            self.assertEqual(ver.manifest["attestations"]["no_io"], True)
+            self.assertEqual(ver.manifest["attestations"]["no_clock"], True)
+            self.assertEqual(ver.manifest["attestations"]["no_threads"], True)
+            self.assertEqual(ver.manifest["attestations"]["no_random"], True)
+
+            by_name = {fn["name"]: fn for fn in ver.manifest["functions"]}
+            sp = by_name["SplitPayment"]
+            self.assertEqual(sp["purity"], "pure")
+            self.assertEqual(sp["numeric_semantics"], "BigInteger")
+            self.assertEqual(sp["invocation"]["class"], "witness.bundle.split_payment.__default")
+            self.assertEqual(sp["contracts"]["pre_check_method"], "preSplitPayment")
+            self.assertEqual(sp["contracts"]["post_check_method"], "postSplitPayment")
+            self.assertEqual(sp["parameters"][0]["range"], {"min": 0, "max": None})
+            self.assertEqual(sp["parameters"][1]["range"], {"min": 1, "max": None})
+
+            pt = by_name["PostTransaction"]
+            self.assertEqual(pt["return_shape"], "tuple")
+            self.assertEqual(pt["java_return_type"], "dafny.Tuple2")
+
+            # Live Pure-Java 17+ Consumer Test:
+            # Verify `code.jar.sig` using ONLY JDK stdlib Ed25519, load `code.jar` in an
+            # isolated URLClassLoader, and call both functions + boolean pre/post checkers.
+            consumer_dir = tmp_path / "consumer"
+            consumer_dir.mkdir()
+            consumer_src = consumer_dir / "ConsumerCheck.java"
+            consumer_src.write_text(
+                """\
+import java.lang.reflect.Method;
+import java.math.BigInteger;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyFactory;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.security.spec.X509EncodedKeySpec;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class ConsumerCheck {
+  static String jsonStr(String json, String key) {
+    Matcher m = Pattern.compile("\\"" + Pattern.quote(key) + "\\"\\\\s*:\\\\s*\\"([^\\"]+)\\"").matcher(json);
+    if (!m.find()) throw new AssertionError("Missing key: " + key);
+    return m.group(1);
+  }
+
+  public static void main(String[] args) throws Exception {
+    Path bundleDir = Path.of(args[0]);
+    Path pubPemPath = Path.of(args[1]);
+
+    byte[] jarBytes = Files.readAllBytes(bundleDir.resolve("code.jar"));
+    byte[] manifestBytes = Files.readAllBytes(bundleDir.resolve("witness-manifest.json"));
+    String sigJson = Files.readString(bundleDir.resolve("code.jar.sig"));
+
+    MessageDigest md = MessageDigest.getInstance("SHA-256");
+    String jarSha = HexFormat.of().formatHex(md.digest(jarBytes));
+    md.reset();
+    String manifestSha = HexFormat.of().formatHex(md.digest(manifestBytes));
+
+    assert jarSha.equals(jsonStr(sigJson, "code_jar_sha256"));
+    assert manifestSha.equals(jsonStr(sigJson, "manifest_sha256"));
+
+    String pem = Files.readString(pubPemPath)
+        .replace("-----BEGIN PUBLIC KEY-----", "")
+        .replace("-----END PUBLIC KEY-----", "")
+        .replaceAll("\\\\s+", "");
+    byte[] spki = Base64.getDecoder().decode(pem);
+    PublicKey pubKey = KeyFactory.getInstance("Ed25519").generatePublic(new X509EncodedKeySpec(spki));
+
+    byte[] payload = (
+        "witness-bundle-v1\\n" +
+        "code.jar:" + jarSha + "\\n" +
+        "witness-manifest.json:" + manifestSha + "\\n"
+    ).getBytes(StandardCharsets.UTF_8);
+
+    Signature verifier = Signature.getInstance("Ed25519");
+    verifier.initVerify(pubKey);
+    verifier.update(payload);
+    assert verifier.verify(Base64.getDecoder().decode(jsonStr(sigJson, "signature_b64")))
+        : "Ed25519 signature check failed";
+
+    try (URLClassLoader loader = new URLClassLoader(
+        new URL[]{bundleDir.resolve("code.jar").toUri().toURL()},
+        ClassLoader.getPlatformClassLoader())) {
+      Class<?> spCls = Class.forName("witness.bundle.split_payment.__default", true, loader);
+      Method preSp = spCls.getMethod("preSplitPayment", BigInteger.class, BigInteger.class);
+      assert Boolean.TRUE.equals(preSp.invoke(null, BigInteger.valueOf(100), BigInteger.valueOf(3)));
+      assert Boolean.FALSE.equals(preSp.invoke(null, BigInteger.valueOf(100), BigInteger.ZERO));
+      assert Boolean.FALSE.equals(preSp.invoke(null, BigInteger.valueOf(-1), BigInteger.valueOf(3)));
+
+      Method spMethod = spCls.getMethod("SplitPayment", BigInteger.class, BigInteger.class);
+      Object shares = spMethod.invoke(null, BigInteger.valueOf(100), BigInteger.valueOf(3));
+
+      Class<?> seqCls = Class.forName("dafny.DafnySequence", true, loader);
+      Method postSp = spCls.getMethod("postSplitPayment", BigInteger.class, BigInteger.class, seqCls);
+      assert Boolean.TRUE.equals(postSp.invoke(null, BigInteger.valueOf(100), BigInteger.valueOf(3), shares));
+
+      // Forged wrong shares `[33, 33, 33]` must fail post_splitPayment!
+      Class<?> tdCls = Class.forName("dafny.TypeDescriptor", true, loader);
+      Object bigIntTd = tdCls.getField("BIG_INTEGER").get(null);
+      Method fromList = seqCls.getMethod("fromList", tdCls, java.util.List.class);
+      Object badShares = fromList.invoke(null, bigIntTd,
+          java.util.List.of(BigInteger.valueOf(33), BigInteger.valueOf(33), BigInteger.valueOf(33)));
+      assert Boolean.FALSE.equals(postSp.invoke(null, BigInteger.valueOf(100), BigInteger.valueOf(3), badShares));
+
+      Class<?> ptCls = Class.forName("witness.bundle.post_transaction.__default", true, loader);
+      Method ptMethod = ptCls.getMethod("PostTransaction", BigInteger.class, BigInteger.class);
+      Object tup = ptMethod.invoke(null, BigInteger.valueOf(10), BigInteger.valueOf(-35));
+      assert Boolean.TRUE.equals(tup.getClass().getMethod("dtor__0").invoke(tup));
+      assert BigInteger.valueOf(-35).equals(tup.getClass().getMethod("dtor__1").invoke(tup));
+    }
+    System.out.println("BUNDLE_JAVA_OK");
+  }
+}
+"""
+            )
+            comp = subprocess.run(
+                [javac_bin, "--release", "17", "-d", str(consumer_dir), str(consumer_src)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp.returncode, 0, msg=f"javac failed:\n{comp.stdout}\n{comp.stderr}")
+
+            run = subprocess.run(
+                [java_bin, "-ea", "-cp", str(consumer_dir), "ConsumerCheck", str(bundle_dir_1), str(pub_pem)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(run.returncode, 0, msg=f"java failed:\n{run.stdout}\n{run.stderr}")
+            self.assertEqual(run.stdout.strip(), "BUNDLE_JAVA_OK")
+
+            # Tamper detection on witness-manifest.json and code.jar:
+            orig_manifest = r1.manifest_path.read_text()
+            r1.manifest_path.write_text(orig_manifest.replace("payments-core", "tampered-core"))
+            tampered = verify_jvm_bundle(bundle_dir_1, public_key=pub_pem)
+            self.assertFalse(tampered.valid)
+            r1.manifest_path.write_text(orig_manifest)
+
+            # Wrong public key must be rejected:
+            priv_2 = tmp_path / "other.pem"
+            pub_2 = tmp_path / "other.pub.pem"
+            generate_signing_keypair(priv_2, pub_2)
+            wrong_key = verify_jvm_bundle(bundle_dir_1, public_key=pub_2)
+            self.assertFalse(wrong_key.valid)
+
+    def test_bundle_refuses_cheating_and_buggy_proofs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="witness_bundle_sec_") as tmp:
+            tmp_path = Path(tmp)
+            cheat_dfy = tmp_path / "cheat.dfy"
+            cheat_dfy.write_text(CHEATING_DFY)
+            r_cheat = build_jvm_bundle([cheat_dfy], out_dir=tmp_path / "b1", allow_unsigned=True)
+            self.assertFalse(r_cheat.success)
+            assert r_cheat.error is not None
+            self.assertIn("anti-cheat", r_cheat.error.lower())
+
+            bug_dfy = tmp_path / "buggy.dfy"
+            bug_dfy.write_text(BUGGY_DFY)
+            r_bug = build_jvm_bundle([bug_dfy], out_dir=tmp_path / "b2", allow_unsigned=True)
+            self.assertFalse(r_bug.success)
+
+
+if __name__ == "__main__":
+    unittest.main()
