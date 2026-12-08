@@ -12,8 +12,10 @@ Covers:
 
 from __future__ import annotations
 
+import copy
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -21,6 +23,109 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+
+try:
+    import jsonschema as _jsonschema
+except ImportError:  # pragma: no cover - optional dev dependency; stdlib validator always runs
+    _jsonschema = None
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_MANIFEST_SCHEMA_PATH = _REPO_ROOT / "schemas" / "witness-manifest.v1.schema.json"
+_TRIAGE_SCHEMA_PATH = _REPO_ROOT / "schemas" / "triage.v1.schema.json"
+
+
+def _matches_json_type(val: object, jtype: str) -> bool:
+    if jtype == "object":
+        return isinstance(val, dict)
+    if jtype == "array":
+        return isinstance(val, list)
+    if jtype == "string":
+        return isinstance(val, str)
+    if jtype == "boolean":
+        return isinstance(val, bool)
+    if jtype == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if jtype == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if jtype == "null":
+        return val is None
+    raise ValueError(f"Unsupported JSON type {jtype!r}")
+
+
+def _validate_stdlib(
+    instance: object,
+    schema: dict,
+    *,
+    root: dict | None = None,
+    path: str = "$",
+) -> None:
+    root_schema = root or schema
+    if "$ref" in schema:
+        ref = schema["$ref"]
+        if not ref.startswith("#/"):
+            raise AssertionError(f"{path}: external $ref unsupported in stdlib check: {ref}")
+        target = root_schema
+        for part in ref[2:].split("/"):
+            target = target[part]
+        _validate_stdlib(instance, target, root=root_schema, path=path)
+        return
+
+    if "anyOf" in schema:
+        errs: list[str] = []
+        for sub in schema["anyOf"]:
+            try:
+                _validate_stdlib(instance, sub, root=root_schema, path=path)
+                return
+            except AssertionError as exc:
+                errs.append(str(exc))
+        raise AssertionError(f"{path}: failed anyOf: {errs}")
+
+    if "const" in schema and instance != schema["const"]:
+        raise AssertionError(f"{path}: expected const {schema['const']!r}, got {instance!r}")
+
+    if "type" in schema:
+        allowed = schema["type"] if isinstance(schema["type"], list) else [schema["type"]]
+        if not any(_matches_json_type(instance, t) for t in allowed):
+            raise AssertionError(f"{path}: expected type {allowed}, got {type(instance).__name__}")
+
+    if "enum" in schema and instance not in schema["enum"]:
+        raise AssertionError(f"{path}: {instance!r} not in enum {schema['enum']}")
+
+    if isinstance(instance, str):
+        if "minLength" in schema and len(instance) < schema["minLength"]:
+            raise AssertionError(f"{path}: string length {len(instance)} < {schema['minLength']}")
+        if "pattern" in schema and re.search(schema["pattern"], instance) is None:
+            raise AssertionError(f"{path}: {instance!r} does not match pattern {schema['pattern']!r}")
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in schema and instance < schema["minimum"]:
+            raise AssertionError(f"{path}: {instance} < minimum {schema['minimum']}")
+
+    if isinstance(instance, list):
+        if "minItems" in schema and len(instance) < schema["minItems"]:
+            raise AssertionError(f"{path}: array len {len(instance)} < minItems {schema['minItems']}")
+        if schema.get("uniqueItems") and len(set(json.dumps(x, sort_keys=True) for x in instance)) != len(instance):
+            raise AssertionError(f"{path}: duplicate items violate uniqueItems")
+        item_schema = schema.get("items")
+        if isinstance(item_schema, dict):
+            for idx, item in enumerate(instance):
+                _validate_stdlib(item, item_schema, root=root_schema, path=f"{path}[{idx}]")
+
+    if isinstance(instance, dict):
+        for req in schema.get("required", []):
+            if req not in instance:
+                raise AssertionError(f"{path}: missing required key {req!r}")
+        props = schema.get("properties", {})
+        for key, prop_schema in props.items():
+            if key in instance:
+                _validate_stdlib(instance[key], prop_schema, root=root_schema, path=f"{path}.{key}")
+
+
+def _assert_valid_schema_doc(instance: object, schema: dict) -> None:
+    _validate_stdlib(instance, schema)
+    if _jsonschema is not None:
+        _jsonschema.Draft202012Validator.check_schema(schema)
+        _jsonschema.validate(instance=instance, schema=schema)
 
 from tests.test_horizontal_build import (
     BUGGY_DFY,
@@ -136,6 +241,24 @@ class TestBundleScannerAndTriage(unittest.TestCase):
         self.assertEqual(len(obj["verifiable_core"]), 1)
         self.assertEqual(obj["unprovable_requirements"][0]["name"], "Webhook")
 
+        triage_schema = json.loads(_TRIAGE_SCHEMA_PATH.read_text())
+        manifest_schema = json.loads(_MANIFEST_SCHEMA_PATH.read_text())
+        if _jsonschema is not None:
+            _jsonschema.Draft202012Validator.check_schema(manifest_schema)
+            _jsonschema.Draft202012Validator.check_schema(triage_schema)
+        _assert_valid_schema_doc(obj, triage_schema)
+
+        # Forward-compatibility: additive unknown fields must pass v1 schema validation.
+        extended = copy.deepcopy(obj)
+        extended["x_custom_consumer_note"] = "allowed"
+        _assert_valid_schema_doc(extended, triage_schema)
+
+        # Negative check: wrong format_version must fail schema validation.
+        bad = copy.deepcopy(obj)
+        bad["format_version"] = "2"
+        with self.assertRaises(Exception):
+            _assert_valid_schema_doc(bad, triage_schema)
+
 
 @unittest.skipUnless(
     _resolve_dafny() is not None and _resolve_java_tools() is not None,
@@ -210,6 +333,22 @@ class TestLiveJvmBundleEndToEnd(unittest.TestCase):
             ver = verify_jvm_bundle(bundle_dir_1, public_key=pub_pem)
             self.assertTrue(ver.valid, msg=ver.errors)
             assert ver.manifest is not None
+
+            # Validate live manifest & triage against published Draft 2020-12 schemas.
+            manifest_schema = json.loads(_MANIFEST_SCHEMA_PATH.read_text())
+            triage_schema = json.loads(_TRIAGE_SCHEMA_PATH.read_text())
+            _assert_valid_schema_doc(ver.manifest, manifest_schema)
+            _assert_valid_schema_doc(json.loads(r1.triage_path.read_text()), triage_schema)
+
+            extended_manifest = copy.deepcopy(ver.manifest)
+            extended_manifest["x_custom"] = 123
+            _assert_valid_schema_doc(extended_manifest, manifest_schema)
+
+            bad_manifest = copy.deepcopy(ver.manifest)
+            bad_manifest["functions"][0]["verdict"] = "UNKNOWN"
+            with self.assertRaises(Exception):
+                _assert_valid_schema_doc(bad_manifest, manifest_schema)
+
             self.assertEqual(ver.manifest["format_version"], BUNDLE_FORMAT_VERSION)
             self.assertEqual(
                 ver.manifest["exports"],

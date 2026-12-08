@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://witness.obsvra.com/schemas/triage.v1.schema.json",
+  "title": "Witness Stage 0 Triage Handoff (v1)",
+  "description": "Optional tool-neutral Stage 0 triage handoff separating pure verifiable core rules from unprovable effectful boundaries.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "format_version",
+    "original_requirement",
+    "verifiable_core",
+    "unprovable_requirements"
+  ],
+  "properties": {
+    "format_version": {
+      "const": "1"
+    },
+    "original_requirement": {
+      "type": "string"
+    },
+    "verifiable_core": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["name", "summary", "requirement", "rationale"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "summary": { "type": "string" },
+          "requirement": { "type": "string" },
+          "rationale": { "type": "string" }
+        }
+      }
+    },
+    "unprovable_requirements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["name", "summary", "boundary_contract", "rationale"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "summary": { "type": "string" },
+          "boundary_contract": { "type": "string" },
+          "rationale": { "type": "string" }
+        }
+      }
+    }
+  }
+}

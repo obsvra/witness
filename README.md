@@ -157,6 +157,7 @@ Measured baseline on the 12-case corpus:
 ## Documentation & Policies
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Pipeline stages, soundness gates, incremental caching, and backend architecture.
+- [`docs/BUNDLE_FORMAT.md`](docs/BUNDLE_FORMAT.md) — Open standard specification for Verified JVM Bundles (Sigstore v0.3 + in-toto v1 + JSON Schemas in [`schemas/`](schemas/)).
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Current contribution policy (Issues & Discussions open; unsolicited PRs paused while backend interfaces stabilize toward v1.0).
 - [`SECURITY.md`](SECURITY.md) — Threat model and vulnerability disclosure policy.
 - [`LICENSE`](LICENSE) — Apache License 2.0 (Copyright 2026 Obsvra / Kevin Krom).
