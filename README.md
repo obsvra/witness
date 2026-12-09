@@ -159,6 +159,8 @@ Measured baseline on the 12-case corpus:
 - **Oracle Convergence:** **100.0%** (2/2), automatically detecting and redrafting cliff-vs-marginal tax ambiguity in 2 rounds.
 - **Weak-Proposer Gate Stress Test (`ollama/bonsai-8b:latest`, 1.2 GB Q2_0):** Passed `response_format: json_schema` in `34.29s`, hallucinated `nat<int>` and English prose in `ensures`, and was stopped deterministically in `3.25s` by Dafny 4.11 before reaching critique or locking — see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#21-empirical-stress-test-soundness-under-weak-proposers).
 
+*Formal-methods experts (Dafny, Why3, F\*, Lean, Rocq/Coq, Isabelle, TLA+):* help expand this Apache-2.0 benchmark — see [`evals/README.md`](evals/README.md) and [witness.obsvra.com/benchmark](https://witness.obsvra.com/benchmark).
+
 ![Hybrid concrete + Z3 symbolic critique reaches 100% trap recall](docs/assets/chart_01_critique_recall_and_gate.png)
 
 ![100% first-pass sound formalization with zero cheats or vacuous specs](docs/assets/chart_02_synthesis_by_tier.png)
@@ -171,6 +173,6 @@ Measured baseline on the 12-case corpus:
 
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Pipeline stages, soundness gates, incremental caching, and backend architecture.
 - [`docs/BUNDLE_FORMAT.md`](docs/BUNDLE_FORMAT.md) — Open standard specification for Verified Bundles (JVM & .NET) and build provenance attestations (Sigstore v0.3 + in-toto v1 + JSON Schemas in [`schemas/`](schemas/)).
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Current contribution policy (Issues & Discussions open; unsolicited PRs paused while backend interfaces stabilize toward v1.0).
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Current contribution policy (PRs open for `evals/` gated on review; core `witness/` PRs paused while backend interfaces stabilize toward v1.0).
 - [`SECURITY.md`](SECURITY.md) — Threat model and vulnerability disclosure policy.
 - [`LICENSE`](LICENSE) — Apache License 2.0 (Copyright 2026 Obsvra / Kevin Krom).
