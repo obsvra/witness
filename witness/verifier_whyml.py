@@ -49,6 +49,7 @@ def verify(
         cmd,
         capture_output=True,
         text=True,
+        timeout=max(60.0, float(timelimit or 0) + 30.0),
     )
     return VerifyResult(
         passed=result.returncode == 0,

@@ -53,7 +53,10 @@ from witness.build import (
     parse_datatypes,
     parse_primary_signature,
 )
-from witness.sanity_gate import DEFAULT_DAFNY_PATH, check_anti_cheat, run_dafny_audit
+from witness.contract_bind import check_contract_binding
+from witness.dafny_runner import DEFAULT_DAFNY_PATH, default_dafny_timeout, resolve_dafny_bin
+from witness.lock import load_locked_spec
+from witness.sanity_gate import check_anti_cheat, run_dafny_audit
 
 BUNDLE_FORMAT_VERSION = "1"
 SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
@@ -990,7 +993,7 @@ def _verify_dsse_signature(
             cmd = [openssl_bin, "pkeyutl", "-verify", "-pubin", "-inkey", str(pub_pem), "-rawin", "-sigfile", str(sig_file), "-in", str(payload_file)]
         else:
             cmd = [openssl_bin, "dgst", "-sha256", "-verify", str(pub_pem), "-signature", str(sig_file), str(payload_file)]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
         if proc.returncode != 0:
             errors.append("DSSE signature verification failed")
     return errors
@@ -1292,7 +1295,7 @@ def _translate_unit_with_checkers(
             "--output",
             str(tmp_out),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=default_dafny_timeout())
         if proc.returncode == 0:
             if target_backend == "java" or (tmp_out.parent / f"{tmp_out.name}.cs").exists():
                 return True, meta, init_meta, ""
@@ -1394,7 +1397,7 @@ def build_jvm_bundle(
             error="`javac` not found on PATH; JDK 17+ is required to compile `code.jar`.",
         )
 
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
+    binary = resolve_dafny_bin(dafny_bin)
     toolchain_info = _load_toolchain_info(toolchain_lock)
     witness_ver = _witness_version()
 
@@ -1457,6 +1460,13 @@ def build_jvm_bundle(
             )
             locked_cand = dfy_path.parent.parent / "specs" / f"{sig.method_name}.locked.json"
             if locked_cand.exists():
+                bind = check_contract_binding(raw_source, load_locked_spec(locked_cand))
+                if not bind.matched:
+                    return BundleResult(
+                        success=False,
+                        bundle_dir=resolved_out,
+                        error=f"SPEC_DRIFT against locked spec {locked_cand.name}:\n" + "\n".join(bind.violations),
+                    )
                 locked_spec_hash: str | None = _sha256_file(locked_cand)
                 spec_hash = locked_spec_hash
                 spec_lock_status = "locked"
@@ -1675,6 +1685,7 @@ def build_jvm_bundle(
             [javac_bin, "--release", str(DEFAULT_JAVA_RELEASE), "-d", str(classes_dir), *java_files],
             capture_output=True,
             text=True,
+            timeout=120,
         )
         if comp.returncode != 0:
             return BundleResult(
@@ -2176,7 +2187,7 @@ def build_dotnet_bundle(
             error="`dotnet` SDK not found on PATH; .NET 8+ SDK is required to compile `code.dll`.",
         )
 
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
+    binary = resolve_dafny_bin(dafny_bin)
     toolchain_base = _load_toolchain_info(toolchain_lock)
     toolchain_info = {
         "dafny": toolchain_base["dafny"],
@@ -2249,6 +2260,14 @@ def build_dotnet_bundle(
             )
             locked_cand = dfy_path.parent.parent / "specs" / f"{sig.method_name}.locked.json"
             if locked_cand.exists():
+                bind = check_contract_binding(raw_source, load_locked_spec(locked_cand))
+                if not bind.matched:
+                    return BundleResult(
+                        success=False,
+                        runtime="dotnet",
+                        bundle_dir=resolved_out,
+                        error=f"SPEC_DRIFT against locked spec {locked_cand.name}:\n" + "\n".join(bind.violations),
+                    )
                 locked_spec_hash: str | None = _sha256_file(locked_cand)
                 spec_hash = locked_spec_hash
                 spec_lock_status = "locked"
@@ -2472,6 +2491,7 @@ def build_dotnet_bundle(
             [dotnet_bin, "build", str(csproj_path), "-c", "Release", "-o", str(build_out_dir)],
             capture_output=True,
             text=True,
+            timeout=120,
         )
         compiled_dll = build_out_dir / "code.dll"
         if comp.returncode != 0 or not compiled_dll.exists():

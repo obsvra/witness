@@ -24,12 +24,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from witness.dafny_runner import DEFAULT_DAFNY_PATH, verify_dafny_text
 from witness.draft import DraftSpec
 from witness.llm import StructuredRequest, call_structured, resolve_stage_config
 from witness.sanity_gate import check_anti_cheat, run_dafny_audit_text
 
 DEFAULT_MODEL = "claude-sonnet-5"
-DEFAULT_DAFNY_PATH = Path(__file__).resolve().parent.parent / ".toolchain" / "dafny" / "dafny"
 DEFAULT_MAX_ATTEMPTS = 5
 
 SYSTEM_PROMPT = """\
@@ -142,12 +142,8 @@ def _generate_candidate(
 
 
 def _verify_text(dfy_text: str, dafny_bin: Path | str | None = None) -> tuple[bool, str]:
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
-    with tempfile.TemporaryDirectory() as tmp:
-        dfy_path = Path(tmp) / "candidate.dfy"
-        dfy_path.write_text(dfy_text)
-        result = subprocess.run([str(binary), "verify", str(dfy_path)], capture_output=True, text=True)
-    return result.returncode == 0, result.stdout + result.stderr
+    res = verify_dafny_text(dfy_text, dafny_bin=dafny_bin, filename="candidate.dfy")
+    return res.returncode == 0 and not res.timed_out, res.combined
 
 
 def implement_and_verify(

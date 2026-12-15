@@ -26,8 +26,8 @@ from typing import Any
 from witness.build import parse_primary_signature
 from witness.bundle import _extract_balanced_parens, _parse_method_details
 from witness.critique import Finding
+from witness.dafny_runner import DEFAULT_DAFNY_PATH, resolve_dafny_bin, run_dafny
 from witness.lock import load_locked_spec
-from witness.sanity_gate import DEFAULT_DAFNY_PATH
 from witness.symbolic_critique import parse_dafny_counterexample
 
 DEFAULT_MUTANT_TIMEOUT_SECONDS = 20
@@ -181,7 +181,7 @@ class MutationReport:
 
 
 def _dafny_bin(dafny_bin: Path | str | None = None) -> Path:
-    return Path(dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH)
+    return resolve_dafny_bin(dafny_bin)
 
 
 def _run_dafny_text(
@@ -191,18 +191,14 @@ def _run_dafny_text(
     extract_counterexample: bool = False,
     timeout: int = DEFAULT_MUTANT_TIMEOUT_SECONDS,
 ) -> tuple[bool, int, str]:
-    cmd = [str(dafny_bin), "verify"]
-    if extract_counterexample:
-        cmd.append("--extract-counterexample")
     with tempfile.TemporaryDirectory(prefix="witness_mut_") as tmp:
         dfy_path = Path(tmp) / "mutant.dfy"
         dfy_path.write_text(dfy_source, encoding="utf-8")
-        cmd.append(str(dfy_path))
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return False, -1, "TimeoutExpired during Dafny verification"
-    return proc.returncode == 0, proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+        args = ["--extract-counterexample", str(dfy_path)] if extract_counterexample else [str(dfy_path)]
+        res = run_dafny("verify", args, dafny_bin=dafny_bin, timeout=float(timeout))
+    if res.timed_out:
+        return False, -1, "TimeoutExpired during Dafny verification"
+    return res.returncode == 0, res.returncode, res.combined
 
 
 def _build_code_mask(text: str) -> list[bool]:

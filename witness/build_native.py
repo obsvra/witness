@@ -33,6 +33,8 @@ import stat
 import subprocess
 import tempfile
 from pathlib import Path
+
+from witness.dafny_runner import default_dafny_timeout
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -369,7 +371,7 @@ def build_go_verified(
             env["PATH"] = env.get("PATH", "") + ":" + str(shim_dir)
 
         cmd = [str(binary), "translate", "go", "--include-runtime", str(dfy_path), "--output", str(tmp_out)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=default_dafny_timeout())
         if proc.returncode != 0:
             err = (proc.stdout + "\n" + proc.stderr).strip()
             return BuildResult(
@@ -680,7 +682,7 @@ def build_cs_verified(
         tmp_path = Path(tmp)
         tmp_out = tmp_path / sig.python_name
         cmd = [str(binary), "translate", "cs", "--include-runtime", str(dfy_path), "--output", str(tmp_out)]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=default_dafny_timeout())
         if proc.returncode != 0:
             err = (proc.stdout + "\n" + proc.stderr).strip()
             return BuildResult(
@@ -1061,7 +1063,7 @@ def build_rs_verified(
             "--output",
             str(tmp_out),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=default_dafny_timeout())
         if proc.returncode != 0:
             err = (proc.stdout + "\n" + proc.stderr).strip()
             return BuildResult(
@@ -1468,7 +1470,7 @@ def build_java_verified(
             "--output",
             str(tmp_out),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=default_dafny_timeout())
         if proc.returncode != 0:
             err = (proc.stdout + "\n" + proc.stderr).strip()
             return BuildResult(

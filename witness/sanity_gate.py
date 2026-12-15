@@ -37,9 +37,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from witness.dafny_runner import (
+    DEFAULT_DAFNY_PATH,
+    resolve_dafny_bin,
+    run_dafny,
+    verify_dafny_text,
+)
 from witness.draft import DraftSpec
-
-DEFAULT_DAFNY_PATH = Path(__file__).resolve().parent.parent / ".toolchain" / "dafny" / "dafny"
 
 _EXPECTED_STUB_ERROR_MARKERS = (
     "a postcondition could not be proved on this return path",
@@ -297,11 +301,12 @@ def run_dafny_audit(
     *,
     dafny_bin: Path | str | None = None,
     timeout: float = 60.0,
+    runner=subprocess.run,
 ) -> AntiCheatResult:
     """Run ``dafny audit`` and fail closed on any finding or execution error."""
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
+    binary = resolve_dafny_bin(dafny_bin)
     try:
-        proc = subprocess.run(
+        proc = runner(
             [str(binary), "audit", str(dfy_path)],
             capture_output=True,
             text=True,
@@ -530,16 +535,12 @@ def _run_dafny_verify(
     *,
     extract_counterexample: bool = False,
 ) -> tuple[bool, str]:
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
-    cmd = [str(binary), "verify"]
-    if extract_counterexample:
-        cmd.append("--extract-counterexample")
     with tempfile.TemporaryDirectory() as tmp:
         dfy_path = Path(tmp) / "check.dfy"
-        dfy_path.write_text(dfy_source)
-        cmd.append(str(dfy_path))
-        result = subprocess.run(cmd, capture_output=True, text=True)
-    return result.returncode == 0, result.stdout + result.stderr
+        dfy_path.write_text(dfy_source, encoding="utf-8")
+        args = ["--extract-counterexample", str(dfy_path)] if extract_counterexample else [str(dfy_path)]
+        res = run_dafny("verify", args, dafny_bin=dafny_bin)
+    return res.returncode == 0 and not res.timed_out, res.combined
 
 
 def check_non_vacuity(

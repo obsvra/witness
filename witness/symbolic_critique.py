@@ -34,10 +34,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from witness.critique import DEFAULT_MODEL, Finding
+from witness.dafny_runner import DEFAULT_DAFNY_PATH, run_dafny
 from witness.draft import DraftSpec
 from witness.llm import StructuredRequest, call_structured, resolve_stage_config
 from witness.sanity_gate import (
-    DEFAULT_DAFNY_PATH,
     _default_witness_literal,
     check_anti_cheat,
     classify_dafny_diagnostics,
@@ -281,16 +281,12 @@ def _run_dafny_verify(
     *,
     extract_counterexample: bool = False,
 ) -> tuple[bool, str]:
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
-    cmd = [str(binary), "verify"]
-    if extract_counterexample:
-        cmd.append("--extract-counterexample")
     with tempfile.TemporaryDirectory() as tmp:
         dfy_path = Path(tmp) / "attack.dfy"
-        dfy_path.write_text(dfy_source)
-        cmd.append(str(dfy_path))
-        result = subprocess.run(cmd, capture_output=True, text=True)
-    return result.returncode == 0, result.stdout + result.stderr
+        dfy_path.write_text(dfy_source, encoding="utf-8")
+        args = ["--extract-counterexample", str(dfy_path)] if extract_counterexample else [str(dfy_path)]
+        res = run_dafny("verify", args, dafny_bin=dafny_bin)
+    return res.returncode == 0 and not res.timed_out, res.combined
 
 
 def execute_symbolic_attack(

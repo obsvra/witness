@@ -130,7 +130,7 @@ class TestManifestAndIncrementalUnit(unittest.TestCase):
             (src / "c.dfy").write_text("method C(x: nat) returns (y: nat) { y := x; }")
             (specs / "B.locked.json").write_text(json.dumps({
                 "method_name": "B", "requirement": "id", "backend": "dafny",
-                "spec_text": "spec v1", "content_hash": "h1", "confirmed_at": "now",
+                "spec_text": "method B(x: nat) returns (y: nat)", "content_hash": "h1", "confirmed_at": "now",
                 "finding_count": 0, "depends_on": [],
             }))
             (root / "witness.toml").write_text(
@@ -169,7 +169,7 @@ class TestManifestAndIncrementalUnit(unittest.TestCase):
             # Locked spec edit to B -> BOTH B and dependent A re-verify, C stays cached!
             (specs / "B.locked.json").write_text(json.dumps({
                 "method_name": "B", "requirement": "id v2", "backend": "dafny",
-                "spec_text": "spec v2", "content_hash": "h2", "confirmed_at": "now",
+                "spec_text": "method B(x: nat) returns (y: nat)\n// spec v2", "content_hash": "h2", "confirmed_at": "now",
                 "finding_count": 0, "depends_on": [],
             }))
             called.clear()

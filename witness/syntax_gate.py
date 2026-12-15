@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from witness.dafny_runner import DEFAULT_DAFNY_PATH, default_dafny_timeout, resolve_dafny_bin, run_dafny
 from witness.draft import DraftSpec, draft_spec
 from witness.sanity_gate import (
     AntiCheatViolation,
@@ -39,8 +40,6 @@ from witness.sanity_gate import (
 )
 
 DEFAULT_MAX_DRAFT_ATTEMPTS = 3
-
-DEFAULT_DAFNY_PATH = Path(__file__).resolve().parent.parent / ".toolchain" / "dafny" / "dafny"
 
 # Why3 is installed via opam (see why3-toolchain.lock), not a pinned
 # release zip like Dafny -- no fixed path to point at, so this resolves
@@ -77,6 +76,7 @@ def _check_draft_syntax_whyml(spec: DraftSpec, why3_bin: str) -> SyntaxCheckResu
             [why3_bin, "prove", "--type-only", str(mlw_path)],
             capture_output=True,
             text=True,
+            timeout=default_dafny_timeout(),
         )
         raw_output = result.stdout + result.stderr
 
@@ -119,20 +119,23 @@ def check_draft_syntax(
         binary = why3_bin or os.environ.get("WITNESS_WHY3_PATH") or DEFAULT_WHY3_PATH
         return _check_draft_syntax_whyml(spec, binary)
 
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
+    binary = resolve_dafny_bin(dafny_bin)
 
     with tempfile.TemporaryDirectory() as tmp:
         dfy_path = Path(tmp) / "draft.dfy"
         dfy_path.write_text(rendered)
-        result = subprocess.run(
-            [str(binary), "verify", str(dfy_path)],
-            capture_output=True,
-            text=True,
+        result = run_dafny(
+            "verify",
+            [str(dfy_path)],
+            dafny_bin=binary,
+            runner=subprocess.run,
         )
-        raw_output = result.stdout + result.stderr
+        raw_output = result.combined
 
         diagnostics = classify_dafny_diagnostics(raw_output, allow_stub_errors=True)
         errors = diagnostics.unexpected_errors + diagnostics.framing_errors
+        if result.timed_out and not errors:
+            errors = [raw_output.strip()]
         if errors:
             return SyntaxCheckResult(
                 passed=False,
@@ -141,7 +144,7 @@ def check_draft_syntax(
                 trigger_warnings=diagnostics.trigger_warnings,
             )
 
-        audit = run_dafny_audit(dfy_path, dafny_bin=binary)
+        audit = run_dafny_audit(dfy_path, dafny_bin=binary, runner=subprocess.run)
         if not audit.passed:
             return SyntaxCheckResult(
                 passed=False,

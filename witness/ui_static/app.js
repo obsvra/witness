@@ -10,6 +10,19 @@ const EXAMPLES = {
     "Transition an OrderState (Pending, Paid, Cancelled) given amountPaid and orderTotal: Cancelled stays Cancelled, Paid stays Paid, and Pending becomes Paid once amountPaid >= orderTotal.",
 };
 
+function _consumeOwnerTokenFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const tok = params.get("token");
+  if (tok && tok.trim()) {
+    sessionStorage.setItem("witness-owner-token", tok.trim());
+    params.delete("token");
+    const qs = params.toString();
+    const cleanUrl = window.location.pathname + (qs ? `?${qs}` : "") + window.location.hash;
+    window.history.replaceState(null, "", cleanUrl);
+  }
+  return sessionStorage.getItem("witness-owner-token") || null;
+}
+
 const state = {
   activeSessionId: null,
   pollTimer: null,
@@ -18,6 +31,7 @@ const state = {
   ambiguityAnswers: {},
   lastRepoMarkdown: null,
   inspectorContent: "",
+  ownerToken: _consumeOwnerTokenFromUrl(),
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -32,9 +46,13 @@ function esc(str) {
 }
 
 async function api(path, options = {}) {
+  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  if (state.ownerToken) {
+    headers["X-Witness-Owner-Token"] = state.ownerToken;
+  }
   const res = await fetch(path, {
-    headers: { "Content-Type": "application/json", ...(options.headers || {}) },
     ...options,
+    headers,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {

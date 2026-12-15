@@ -62,6 +62,7 @@ def _check_ce(mlw_path: Path, why3_bin: str, prover: str) -> dict[str, str] | No
         [why3_bin, "prove", "-P", prover, "--check-ce", str(mlw_path)],
         capture_output=True,
         text=True,
+        timeout=60,
     )
     output = result.stdout + result.stderr
     if "could not be verified" in output or "counterexample" not in output.lower():
@@ -90,6 +91,7 @@ def _execute_trial(
         [why3_bin, "execute", "--rac", f"--use={module}", str(mlw_path), call],
         capture_output=True,
         text=True,
+        timeout=30,
     )
     output = result.stdout + result.stderr
 

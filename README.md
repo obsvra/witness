@@ -11,7 +11,7 @@ Instead of asking developers to read or write formal Dafny specifications, Witne
 1. Drafts a formal contract and enforces deterministic **anti-cheat** (`assume`/`{:axiom}`/`requires false` banned) and **constructive non-vacuity** checks.
 2. Runs **concrete + Z3 symbolic adversarial critique** to surface concrete, mechanically verified `(input, output)` edge cases.
 3. Walks you through a **2-minute plain-English interview** (in the terminal or the local web UI `witness ui`), automatically redrafting and regression-checking against your feedback until your intent converges.
-4. Locks the confirmed contract (`specs/<Name>.locked.json`), synthesizes an implementation proved against the formal contract in its `.dfy` file (`src/<name>.dfy`; mechanical lock-to-implementation binding is next on the roadmap), and compiles **working, production-ready libraries** for **Python, TypeScript/JS, Rust (+ C-ABI `.h`), C# (.NET), Go, and Java 17+**.
+4. Locks the confirmed contract (`specs/<Name>.locked.json`), synthesizes an implementation mechanically bound to that locked contract (`src/<name>.dfy`, rejecting `SPEC_DRIFT` if they diverge), and compiles **working, production-ready libraries** for **Python, TypeScript/JS, Rust (+ C-ABI `.h`), C# (.NET), Go, and Java 17+**.
 
 <p align="center">
   <img src="docs/assets/witness-hero.gif" alt="Witness 42-second walkthrough: plain English banking overdraft rule -> Z3 edge-case interview -> 1-attempt Dafny proof -> 6 compiled languages -> 0.00s cached CI" width="100%">

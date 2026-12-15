@@ -2,9 +2,11 @@ name: witness-verify
 
 # Incremental verification & test CI gate for Witness.
 # Exit code contract for `witness verify --all`:
-#   0 -> VERIFIED (all functions proven)
-#   1 -> REFUTED  (concrete counterexample found; blocks merge)
-#   2 -> UNKNOWN  (prover gap; blocks merge conservatively)
+#   0 -> VERIFIED    (all functions proven)
+#   1 -> REFUTED     (concrete counterexample found; blocks merge)
+#   2 -> UNKNOWN     (prover gap; blocks merge conservatively)
+#   3 -> ERROR       (verification harness error; blocks merge)
+#   4 -> SPEC_DRIFT  (implementation drifted from locked spec; blocks merge)
 on:
   push:
     branches: [main]
@@ -32,6 +34,14 @@ jobs:
 
       - name: Install pinned Dafny + Z3 toolchain
         run: ./scripts/install-toolchain.sh
+
+      - name: Restore incremental verification cache
+        uses: actions/cache@v4
+        with:
+          path: .witness-cache
+          key: witness-cache-${{ hashFiles('witness-toolchain.lock') }}-${{ github.sha }}
+          restore-keys: |
+            witness-cache-${{ hashFiles('witness-toolchain.lock') }}-
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v3

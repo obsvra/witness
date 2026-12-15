@@ -88,18 +88,36 @@ def _render_unknown(entry: CacheEntry) -> str:
 
 
 def verify_command(dfy_path: Path, spec_path: Path | None = None) -> int:
-    entry, from_cache = get_or_verify(dfy_path, spec_path=spec_path)
+    try:
+        entry, from_cache = get_or_verify(dfy_path, spec_path=spec_path)
+    except Exception as exc:
+        print(f"ERROR: Verification harness failed for {dfy_path}: {exc}", file=sys.stderr)
+        return 3
     tag = " (cached)" if from_cache else ""
 
     if entry.verdict == "VERIFIED":
         print(f"VERIFIED{tag}: {dfy_path}")
         return 0
 
+    if entry.verdict == "SPEC_DRIFT":
+        print(f"SPEC_DRIFT{tag}: {dfy_path}")
+        if entry.failed_check:
+            print(entry.failed_check)
+        return 4
+
+    if entry.verdict == "ERROR":
+        print(f"ERROR{tag}: {dfy_path}: {entry.failed_check or 'internal harness error'}", file=sys.stderr)
+        return 3
+
     if entry.verdict == "REFUTED":
         if spec_path is not None:
             target_name = load_locked_spec(spec_path).method_name
         else:
-            target_name = load_fuzz_spec(spec_path_for(dfy_path)).target
+            sidecar = spec_path_for(dfy_path)
+            if sidecar.exists():
+                target_name = load_fuzz_spec(sidecar).target
+            else:
+                target_name = Path(dfy_path).stem
         print(f"REFUTED{tag}: {dfy_path}")
         print(_render_refuted(target_name, entry))
         return 1
@@ -151,6 +169,7 @@ def build_command(
     out_dir: Path | None = None,
     method_name: str | None = None,
     signing_key: Path | None = None,
+    spec_path: Path | None = None,
 ) -> int:
     res = build_verified(
         dfy_path,
@@ -158,6 +177,7 @@ def build_command(
         out_dir=out_dir,
         method_name=method_name,
         signing_key=signing_key,
+        spec_path=spec_path,
     )
     if not res.success:
         print(f"BUILD FAILED ({target}): {res.error}")
@@ -458,7 +478,6 @@ def _draft_command(
     print("Locking confirmed contract...")
     with timer.stage("stage4_lock"):
         locked = lock_spec(spec, requirement, conv.confirmation)
-        lock_path = write_locked_spec(locked)
 
     print("Constructing and proving implementation...")
     with timer.stage("stage6_implement_and_verify"):
@@ -489,11 +508,9 @@ def _draft_command(
                 print(impl_result.last_error)
             return 3
 
+    lock_path = write_locked_spec(locked)
     filename = _to_snake_case(spec.method_name) + ".dfy"
     out_path = DEFAULT_SRC_DIR / filename
-    if out_path.exists():
-        out_path = DEFAULT_SRC_DIR / (_to_snake_case(spec.method_name) + ".generated.dfy")
-        print(f"\nNote: src/{filename} already exists -- writing to {out_path} instead.")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(impl_result.dfy_text)
@@ -648,6 +665,13 @@ def main(argv: list[str] | None = None) -> int:
     build_parser.add_argument("--out", dest="out_dir", type=Path, default=None)
     build_parser.add_argument("--method", dest="method_name", default=None)
     build_parser.add_argument(
+        "--spec",
+        dest="spec_path",
+        type=Path,
+        default=None,
+        help="Verify contract binding against this locked spec JSON before building",
+    )
+    build_parser.add_argument(
         "--signing-key",
         dest="signing_key",
         type=Path,
@@ -785,6 +809,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=args.out_dir,
             method_name=args.method_name,
             signing_key=args.signing_key,
+            spec_path=args.spec_path,
         )
     if args.command == "ui":
         return serve_ui(

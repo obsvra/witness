@@ -5,5 +5,85 @@
   "spec_text": "method ApplyFeeCap(requestedFee: int, cap: int) returns (actualFee: int)\n  requires requestedFee >= 0\n  requires cap >= 0\n  ensures actualFee <= cap\n  ensures actualFee <= requestedFee\n  ensures requestedFee <= cap ==> actualFee == requestedFee\n  ensures requestedFee > cap ==> actualFee == cap\n  ensures actualFee >= 0\n{\n  // implementation goes here -- stage [6], not this stage\n}",
   "content_hash": "67b4d971be6e8a1dd23f5faf89da8270b0f81fc9e0040acd2686c198f40446ab",
   "confirmed_at": "2026-08-24T20:53:55.049431+00:00",
-  "finding_count": 5
+  "finding_count": 5,
+  "depends_on": [],
+  "confirmations": [
+    {
+      "inputs": {},
+      "output": null,
+      "human_concern": "Real-world fees often include cents (e.g., $2.50); assuming integer-only fees may lose precision or require an implicit scaling convention (e.g., cents) that isn't documented.",
+      "category": "C",
+      "accepted": true,
+      "note": null
+    },
+    {
+      "inputs": {},
+      "output": null,
+      "human_concern": "A negative cap would be nonsensical in practice, but the requirement leaves it implicit; the spec makes it an explicit precondition that callers must satisfy.",
+      "category": "C",
+      "accepted": true,
+      "note": null
+    },
+    {
+      "inputs": {
+        "requestedFee": "100",
+        "cap": "0"
+      },
+      "output": "0",
+      "human_concern": "A cap of zero effectively means 'no fee allowed'; a human should confirm this is the desired behavior rather than treating a zero cap as an error or 'no cap' signal.",
+      "category": "B",
+      "accepted": true,
+      "note": null
+    },
+    {
+      "inputs": {
+        "requestedFee": "0",
+        "cap": "50"
+      },
+      "output": "0",
+      "human_concern": "Zero-fee requests are a natural edge case; confirming they return zero (not an error or the cap) aligns with the 'exactly equal the requested fee' rule but is worth explicit acknowledgement.",
+      "category": "B",
+      "accepted": true,
+      "note": null
+    },
+    {
+      "inputs": {
+        "requestedFee": "0",
+        "cap": "0"
+      },
+      "output": "0",
+      "human_concern": "Both fee and cap being zero is a double-zero degenerate case; a human may want to verify that 'no fee requested and no fee allowed' correctly yields zero rather than being flagged as invalid input.",
+      "category": "B",
+      "accepted": true,
+      "note": null
+    }
+  ],
+  "draft_spec": {
+    "method_name": "ApplyFeeCap",
+    "parameters": [
+      {
+        "name": "requestedFee",
+        "type": "int"
+      },
+      {
+        "name": "cap",
+        "type": "int"
+      }
+    ],
+    "return_name": "actualFee",
+    "return_type": "int",
+    "requires": [
+      "requestedFee >= 0",
+      "cap >= 0"
+    ],
+    "ensures": [
+      "actualFee <= cap",
+      "actualFee <= requestedFee",
+      "requestedFee <= cap ==> actualFee == requestedFee",
+      "requestedFee > cap ==> actualFee == cap",
+      "actualFee >= 0"
+    ],
+    "helper_functions": [],
+    "datatypes": []
+  }
 }

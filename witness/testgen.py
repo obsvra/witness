@@ -20,7 +20,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from witness.sanity_gate import DEFAULT_DAFNY_PATH
+from witness.dafny_runner import DEFAULT_DAFNY_PATH, run_dafny
 
 SUPPORTED_TESTGEN_MODES = ("Block", "InlinedBlock", "Path")
 
@@ -31,6 +31,7 @@ _TEST_METHOD_RE = re.compile(r"\bmethod\s+\{:test\}\s+[A-Za-z_][A-Za-z0-9_']*\s*
 
 @dataclass(frozen=True)
 class TestGenResult:
+    __test__ = False
     success: bool
     mode: str
     method_name: str
@@ -121,21 +122,20 @@ def generate_boundary_tests(
     target_method = method_name or infer_primary_method_name(source)
     wrapped_source, mod_name = wrap_for_test_generation(source, target_method)
 
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
     with tempfile.TemporaryDirectory(prefix="witness_testgen_") as tmp:
         wrapped_path = Path(tmp) / f"{dfy_path.stem}.dfy"
         wrapped_path.write_text(wrapped_source)
-        cmd = [str(binary), "generate-tests", mode, "--use-basename-for-filename"]
+        args = [mode, "--use-basename-for-filename"]
         if loop_unroll >= 0:
-            cmd.extend(["--loop-unroll", str(loop_unroll)])
+            args.extend(["--loop-unroll", str(loop_unroll)])
         if length_limit > 0:
-            cmd.extend(["--length-limit", str(length_limit)])
-        cmd.append(str(wrapped_path))
+            args.extend(["--length-limit", str(length_limit)])
+        args.append(str(wrapped_path))
 
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = run_dafny("generate-tests", args, dafny_bin=dafny_bin)
 
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout).strip()
+    if proc.returncode != 0 or proc.timed_out:
+        err = proc.combined.strip()
         return TestGenResult(
             success=False,
             mode=mode,

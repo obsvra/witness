@@ -1,6 +1,9 @@
 # Witness verification manifest for incremental repo-wide CI checks (`witness verify --all`).
 # Dependencies are combined from explicit `depends_on` lists, locked specs, and
 # automatic Dafny `include "..."` detection.
+# Note: `src/*_tests.dfy` (e.g. compute_shipping_fee_tests.dfy, post_transaction_tests.dfy)
+# are generated `{:test}` boundary test suites exported by `witness testgen` and are
+# intentionally excluded from manifest verification.
 
 [toolchain]
 lock = "witness-toolchain.lock"

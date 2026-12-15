@@ -20,15 +20,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from witness.fuzz import fuzz, fuzz_against_spec, load_fuzz_spec, spec_path_for
+from witness.contract_bind import check_contract_binding
+from witness.dafny_runner import dafny_binary_fingerprint
+from witness.fuzz import FuzzResult, fuzz, fuzz_against_spec, load_fuzz_spec, spec_path_for
 from witness.lock import draft_spec_from_locked, load_locked_spec
+from witness.manifest import detect_dafny_includes_recursive
 from witness.verifier import verify
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / ".witness-cache"
 DEFAULT_TOOLCHAIN_LOCK = Path(__file__).resolve().parent.parent / "witness-toolchain.lock"
@@ -48,31 +54,48 @@ class CacheEntry:
     toolchain_hash: str | None = None
 
 
-def _toolchain_fingerprint(lock_path: Path) -> str:
-    with open(lock_path, "rb") as f:
-        data = tomllib.load(f)
-    return f"{data['dafny_version']}+{data['z3_version']}"
+def _toolchain_fingerprint(lock_path: Path, dafny_bin: Path | str | None = None) -> str:
+    lp = Path(lock_path)
+    if lp.exists():
+        with open(lp, "rb") as f:
+            data = tomllib.load(f)
+        base = f"{data['dafny_version']}+{data['z3_version']}"
+    else:
+        base = "no-lock"
+    return f"{base}+{dafny_binary_fingerprint(dafny_bin)}"
 
 
 def compute_hashes(
     dfy_path: Path,
     spec_path: Path | None = None,
     lock_path: Path = DEFAULT_TOOLCHAIN_LOCK,
+    dafny_bin: Path | str | None = None,
 ) -> tuple[str, str, str]:
     """Compute `(spec_hash, impl_hash, toolchain_hash)` independently.
 
     When `spec_path` (e.g. `specs/<Name>.locked.json`) is given, spec and
     implementation are hashed separately so a spec-only or impl-only edit is
-    distinguishable. When omitted, falls back to hashing `dfy_path` for both.
+    distinguishable. Transitive local `include "..."` files are folded into
+    `impl_hash`. When omitted, falls back to hashing `dfy_path` for both.
     """
-    impl_bytes = Path(dfy_path).read_bytes()
-    impl_hash = hashlib.sha256(impl_bytes).hexdigest()[:16]
+    impl_hasher = hashlib.sha256()
+    impl_hasher.update(Path(dfy_path).read_bytes())
+    for inc in detect_dafny_includes_recursive(Path(dfy_path)):
+        if inc.exists():
+            impl_hasher.update(b"\n--include:")
+            impl_hasher.update(str(inc).encode("utf-8"))
+            impl_hasher.update(b"\n")
+            impl_hasher.update(inc.read_bytes())
+        else:
+            impl_hasher.update(b"\n--missing-include:")
+            impl_hasher.update(str(inc).encode("utf-8"))
+    impl_hash = impl_hasher.hexdigest()[:16]
     spec_hash = (
         hashlib.sha256(Path(spec_path).read_bytes()).hexdigest()[:16]
         if spec_path is not None
         else impl_hash
     )
-    toolchain_hash = hashlib.sha256(_toolchain_fingerprint(lock_path).encode()).hexdigest()[:16]
+    toolchain_hash = hashlib.sha256(_toolchain_fingerprint(lock_path, dafny_bin=dafny_bin).encode()).hexdigest()[:16]
     return spec_hash, impl_hash, toolchain_hash
 
 
@@ -80,8 +103,11 @@ def compute_key(
     dfy_path: Path,
     lock_path: Path = DEFAULT_TOOLCHAIN_LOCK,
     spec_path: Path | None = None,
+    dafny_bin: Path | str | None = None,
 ) -> str:
-    spec_hash, impl_hash, toolchain_hash = compute_hashes(dfy_path, spec_path=spec_path, lock_path=lock_path)
+    spec_hash, impl_hash, toolchain_hash = compute_hashes(
+        dfy_path, spec_path=spec_path, lock_path=lock_path, dafny_bin=dafny_bin
+    )
     return hashlib.sha256(f"{spec_hash}|{impl_hash}|{toolchain_hash}".encode()).hexdigest()[:16]
 
 
@@ -128,6 +154,21 @@ def get_or_verify(
     locked spec is provided.
     """
     spec_hash, impl_hash, toolchain_hash = compute_hashes(dfy_path, spec_path=spec_path, lock_path=lock_path)
+    if spec_path is not None:
+        locked = load_locked_spec(spec_path)
+        bind = check_contract_binding(Path(dfy_path).read_text(encoding="utf-8"), locked)
+        if not bind.matched:
+            return (
+                CacheEntry(
+                    verdict="SPEC_DRIFT",
+                    failed_check="; ".join(bind.violations),
+                    spec_hash=spec_hash,
+                    impl_hash=impl_hash,
+                    toolchain_hash=toolchain_hash,
+                ),
+                False,
+            )
+
     key = hashlib.sha256(f"{spec_hash}|{impl_hash}|{toolchain_hash}".encode()).hexdigest()[:16]
     cached = load(cache_dir, key)
 
@@ -144,16 +185,36 @@ def get_or_verify(
             impl_hash=impl_hash,
             toolchain_hash=toolchain_hash,
         )
+    elif verify_result.timed_out:
+        retries_used = (cached.retries_used + 1) if cached else 0
+        entry = CacheEntry(
+            verdict="UNKNOWN",
+            trials_run=0,
+            retries_used=retries_used,
+            spec_hash=spec_hash,
+            impl_hash=impl_hash,
+            toolchain_hash=toolchain_hash,
+        )
     else:
         locked_draft = None
         if spec_path is not None:
             locked_draft = draft_spec_from_locked(load_locked_spec(spec_path))
 
+        fuzz_result: FuzzResult | None = None
         if locked_draft is not None:
-            fuzz_result = fuzz_against_spec(dfy_path, locked_draft)
-        else:
-            fuzz_spec = load_fuzz_spec(spec_path_for(dfy_path))
-            fuzz_result = fuzz(dfy_path, fuzz_spec)
+            try:
+                fuzz_result = fuzz_against_spec(dfy_path, locked_draft)
+            except Exception as exc:
+                logger.warning("Spec-derived fuzzing failed for %s: %s", dfy_path, exc)
+                fuzz_result = None
+
+        if fuzz_result is None:
+            sidecar = spec_path_for(dfy_path)
+            if sidecar.exists():
+                fuzz_spec = load_fuzz_spec(sidecar)
+                fuzz_result = fuzz(dfy_path, fuzz_spec)
+            else:
+                fuzz_result = FuzzResult(verdict="UNKNOWN", trials_run=0)
 
         if fuzz_result.verdict == "REFUTED":
             entry = CacheEntry(

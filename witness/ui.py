@@ -18,8 +18,10 @@ Two workspaces:
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import secrets
 import threading
 import time
 import urllib.parse
@@ -27,6 +29,7 @@ import uuid
 import webbrowser
 from dataclasses import asdict, dataclass, field
 from http import HTTPStatus
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -653,8 +656,6 @@ class WitnessUIState:
             src_dir = self.repo_root / "src"
             src_dir.mkdir(parents=True, exist_ok=True)
             dfy_path = src_dir / f"{snake}.dfy"
-            if dfy_path.exists():
-                dfy_path = src_dir / f"{snake}.generated.dfy"
             dfy_path.write_text(impl_res.dfy_text)
             session.add_event(
                 f"Implementation verified in {impl_res.attempts} attempt(s) -> {_rel_display(dfy_path, self.repo_root)}",
@@ -721,7 +722,7 @@ class WitnessUIState:
             session.add_event(f"Unexpected error: {exc}", kind="error")
 
 
-def make_handler(state: WitnessUIState) -> type[BaseHTTPRequestHandler]:
+def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> type[BaseHTTPRequestHandler]:
     class WitnessUIHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             # Keep terminal quiet unless explicitly debugging.
@@ -737,7 +738,12 @@ def make_handler(state: WitnessUIState) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_static(self, filename: str) -> None:
+        def _send_static(
+            self,
+            filename: str,
+            *,
+            extra_headers: list[tuple[str, str]] | None = None,
+        ) -> None:
             content_type = _ALLOWED_STATIC.get(filename)
             if content_type is None:
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found"})
@@ -751,8 +757,27 @@ def make_handler(state: WitnessUIState) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for hdr_name, hdr_val in extra_headers or ():
+                self.send_header(hdr_name, hdr_val)
             self.end_headers()
             self.wfile.write(body)
+
+        def _check_owner_token(self) -> bool:
+            if not owner_token:
+                return True
+            cand = (self.headers.get("X-Witness-Owner-Token") or "").strip()
+            if not cand:
+                raw_cookie = self.headers.get("Cookie") or ""
+                if raw_cookie:
+                    jar = SimpleCookie()
+                    jar.load(raw_cookie)
+                    morsel = jar.get("witness_owner_token")
+                    if morsel is not None:
+                        cand = morsel.value.strip()
+            if cand and hmac.compare_digest(cand, owner_token):
+                return True
+            self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Missing or invalid owner UI token"})
+            return False
 
         def _read_json_body(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or 0)
@@ -828,7 +853,15 @@ def make_handler(state: WitnessUIState) -> type[BaseHTTPRequestHandler]:
             path = parsed.path
 
             if path in ("/", "/index.html"):
-                self._send_static("index.html")
+                extra: list[tuple[str, str]] | None = None
+                if owner_token:
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    qtok = (qs.get("token") or [""])[0].strip()
+                    if qtok and hmac.compare_digest(qtok, owner_token):
+                        extra = [
+                            ("Set-Cookie", f"witness_owner_token={owner_token}; HttpOnly; SameSite=Strict; Path=/"),
+                        ]
+                self._send_static("index.html", extra_headers=extra)
                 return
             if path.startswith("/static/"):
                 self._send_static(path[len("/static/") :])
@@ -843,6 +876,8 @@ def make_handler(state: WitnessUIState) -> type[BaseHTTPRequestHandler]:
                         "dafny_available": dafny_bin.exists(),
                     },
                 )
+                return
+            if path.startswith("/api/") and not self._check_owner_token():
                 return
             if path == "/api/repo":
                 self._send_json(HTTPStatus.OK, state.get_repo_snapshot())
@@ -876,6 +911,8 @@ def make_handler(state: WitnessUIState) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:  # noqa: N802
             if not self._check_request_origin_and_host(require_json_ct=True):
+                return
+            if not self._check_owner_token():
                 return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
@@ -961,9 +998,10 @@ def create_server(
     port: int = DEFAULT_PORT,
     manifest_path: Path | None = None,
     state: WitnessUIState | None = None,
+    owner_token: str | None = None,
 ) -> tuple[ThreadingHTTPServer, WitnessUIState]:
     ui_state = state or WitnessUIState(repo_root, manifest_path=manifest_path)
-    handler = make_handler(ui_state)
+    handler = make_handler(ui_state, owner_token=owner_token)
     server = ThreadingHTTPServer((host, port), handler)
     return server, ui_state
 
@@ -977,9 +1015,18 @@ def serve_ui(
     manifest_path: Path | None = None,
 ) -> int:
     load_env()
-    server, _ = create_server(repo_root, host=host, port=port, manifest_path=manifest_path)
+    owner_token = None if os.environ.get("WITNESS_UI_NO_AUTH") == "1" else secrets.token_urlsafe(24)
+    server, _ = create_server(
+        repo_root,
+        host=host,
+        port=port,
+        manifest_path=manifest_path,
+        owner_token=owner_token,
+    )
     actual_host, actual_port = server.server_address[:2]
     url = f"http://{actual_host}:{actual_port}"
+    if owner_token:
+        url = f"{url}/?token={owner_token}"
     print(f"Witness UI listening at {url}  (repo: {Path(repo_root).resolve()})")
     print("Press Ctrl+C to stop.")
     if open_browser:

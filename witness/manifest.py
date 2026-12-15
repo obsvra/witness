@@ -53,6 +53,23 @@ def _detect_dafny_includes(dfy_path: Path) -> list[Path]:
     return out
 
 
+def detect_dafny_includes_recursive(dfy_path: Path) -> list[Path]:
+    """Return sorted resolved paths of all transitive local `include "..."` targets."""
+    root_resolved = Path(dfy_path).resolve()
+    queue = _detect_dafny_includes(root_resolved)
+    seen: set[Path] = {root_resolved}
+    closure: list[Path] = []
+    while queue:
+        cand = queue.pop(0).resolve()
+        if cand in seen:
+            continue
+        seen.add(cand)
+        closure.append(cand)
+        if cand.exists():
+            queue.extend(_detect_dafny_includes(cand))
+    return sorted(closure)
+
+
 def _infer_method_name(dfy_path: Path) -> str:
     text = dfy_path.read_text()
     matches = [m.group("name") for m in _METHOD_RE.finditer(text)]

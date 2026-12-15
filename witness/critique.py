@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from witness.dafny_runner import DEFAULT_DAFNY_PATH, default_dafny_timeout, resolve_dafny_bin
 from witness.draft import DraftSpec
 from witness.llm import (
     OPENROUTER_BASE_URL,
@@ -50,7 +51,6 @@ from witness.llm import (
 )
 
 DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b:free"
-DEFAULT_DAFNY_PATH = Path(__file__).resolve().parent.parent / ".toolchain" / "dafny" / "dafny"
 MAX_API_RETRIES = 3
 RETRY_DELAY_SECONDS = 2
 
@@ -132,6 +132,7 @@ class Finding:
     severity: str = "substantive"
     gate_passed: bool | None = None  # None until verify_finding runs
     gate_detail: str | None = None
+    output_unique: bool | None = None
 
 
 def _findings_from_data(args: dict[str, Any]) -> list[Finding]:
@@ -360,6 +361,7 @@ def _verify_finding_whyml(spec: DraftSpec, finding: Finding, why3_bin: str) -> F
             [why3_bin, "execute", f"--use={module_name}", str(mlw_path), expr],
             capture_output=True,
             text=True,
+            timeout=default_dafny_timeout(),
         )
 
     if result.returncode != 0:
@@ -375,7 +377,12 @@ def _verify_finding_whyml(spec: DraftSpec, finding: Finding, why3_bin: str) -> F
 
     passed = violated == ""
     detail = "candidate genuinely satisfies the spec as claimed" if passed else f"model's claim was wrong: {violated}"
-    return Finding(**{**finding.__dict__, "gate_passed": passed, "gate_detail": detail})
+    output_unique: bool | None = finding.output_unique
+    if passed and binary.exists():
+        from witness.confirm import check_output_uniqueness
+
+        output_unique = check_output_uniqueness(spec, finding, dafny_bin=binary)
+    return Finding(**{**finding.__dict__, "gate_passed": passed, "gate_detail": detail, "output_unique": output_unique})
 
 
 def verify_finding(
@@ -411,7 +418,7 @@ def verify_finding(
         detail = f"could not mechanically verify this finding -- could not parse input literal: {e}"
         return Finding(**{**finding.__dict__, "gate_passed": False, "gate_detail": detail})
 
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
+    binary = resolve_dafny_bin(dafny_bin)
     checker_source = _build_checker_dfy(spec, finding)
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -424,17 +431,11 @@ def verify_finding(
                 capture_output=True,
                 text=True,
                 check=True,
+                timeout=default_dafny_timeout(),
             )
-        except subprocess.CalledProcessError as e:
-            # A checker-build failure means WE couldn't mechanically check
-            # this finding at all -- genuinely different from "the model's
-            # claim was wrong" (which means we checked it and it failed).
-            # Confirmed live (2026-08-24): a draft spec using array<T>
-            # instead of seq<T> broke the checker's assumption that a
-            # literal-assigned local var supports .Length -- fails
-            # closed (gate_passed=False) rather than crashing the whole
-            # pipeline and losing all upstream work over it.
-            detail = f"could not mechanically verify this finding -- checker failed to build: {e.stderr.strip()}"
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+            err_msg = e.stderr.strip() if getattr(e, "stderr", None) else str(e)
+            detail = f"could not mechanically verify this finding -- checker failed to build: {err_msg}"
             return Finding(**{**finding.__dict__, "gate_passed": False, "gate_detail": detail})
 
         module_dir = out_dir.parent / f"{out_dir.name}-py"
@@ -451,7 +452,12 @@ def verify_finding(
 
     passed = violated == ""
     detail = "candidate genuinely satisfies the spec as claimed" if passed else f"model's claim was wrong: {violated}"
-    return Finding(**{**finding.__dict__, "gate_passed": passed, "gate_detail": detail})
+    output_unique: bool | None = finding.output_unique
+    if passed and binary.exists():
+        from witness.confirm import check_output_uniqueness
+
+        output_unique = check_output_uniqueness(spec, finding, dafny_bin=binary)
+    return Finding(**{**finding.__dict__, "gate_passed": passed, "gate_detail": detail, "output_unique": output_unique})
 
 
 def critique_and_verify(

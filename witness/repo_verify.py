@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import time
@@ -38,11 +39,14 @@ from witness.cache import (
     load as load_cache_entry,
     store as store_cache_entry,
 )
+from witness.contract_bind import check_contract_binding
 from witness.depgraph import stale_dependents
 from witness.fuzz import fuzz, fuzz_against_spec, load_fuzz_spec, spec_path_for
 from witness.lock import draft_spec_from_locked, load_locked_spec
-from witness.manifest import FunctionEntry, RepoManifest
+from witness.manifest import FunctionEntry, RepoManifest, detect_dafny_includes_recursive
 from witness.verifier import VerifyResult, verify as run_dafny_verify
+
+logger = logging.getLogger(__name__)
 
 _STATE_FILENAME = "repo-state.json"
 
@@ -67,9 +71,10 @@ class RepoVerifyReport:
     unknown_count: int
     cached_count: int
     fresh_count: int
-    exit_code: int  # 0=all VERIFIED, 1=any REFUTED, 2=any UNKNOWN (and no REFUTED)
+    exit_code: int  # 0=all VERIFIED, 1=any REFUTED, 2=any UNKNOWN, 4=any SPEC_DRIFT
     elapsed_seconds: float
     functions: list[FunctionVerifyReport] = field(default_factory=list)
+    spec_drift_count: int = 0
 
 
 def topological_order(functions: list[FunctionEntry]) -> list[FunctionEntry]:
@@ -159,10 +164,11 @@ def _compute_dep_fingerprint(
             if nested not in seen:
                 queue.append(nested)
 
-    # Also hash any directly included `.dfy` files that aren't registered as
+    # Also hash any directly OR transitively included `.dfy` files that aren't registered as
     # standalone functions in the manifest (e.g., shared helper modules).
+    all_includes = {p.resolve() for p in detect_dafny_includes_recursive(fn.impl_path)} | included_resolved
     registered_paths = {f.impl_path.resolve() for f in by_name.values()}
-    for inc in sorted(included_resolved):
+    for inc in sorted(all_includes):
         if inc not in registered_paths and inc.exists():
             inc_hash = hashlib.sha256(inc.read_bytes()).hexdigest()[:16]
             per_dep[f"include:{inc.name}"] = inc_hash
@@ -227,6 +233,7 @@ def verify_repo(
             fn.impl_path,
             spec_path=fn.spec_path,
             lock_path=manifest.toolchain_lock,
+            dafny_bin=dafny_bin,
         )
         base_hashes[fn.name] = (s_h, i_h, t_h)
         prev = prev_state.get(fn.name)
@@ -247,6 +254,26 @@ def verify_repo(
         fn_t0 = time.monotonic()
         s_h, i_h, t_h = base_hashes[fn.name]
         dep_hash, per_dep = _compute_dep_fingerprint(fn, base_hashes, by_name)
+
+        if fn.spec_path is not None and fn.spec_path.exists():
+            locked = load_locked_spec(fn.spec_path)
+            bind = check_contract_binding(fn.impl_path.read_text(encoding="utf-8"), locked)
+            if not bind.matched:
+                drift_detail = "Contract drift against locked spec: " + "; ".join(bind.violations)
+                reports.append(
+                    FunctionVerifyReport(
+                        name=fn.name,
+                        impl_path=_rel_display(fn.impl_path, manifest.root),
+                        spec_path=_rel_display(fn.spec_path, manifest.root),
+                        verdict="SPEC_DRIFT",
+                        from_cache=False,
+                        change_reasons=["spec_drift"],
+                        elapsed_seconds=round(time.monotonic() - fn_t0, 3),
+                        detail=drift_detail,
+                    )
+                )
+                continue
+
         cache_key = hashlib.sha256(f"{s_h}|{i_h}|{dep_hash}|{t_h}".encode()).hexdigest()[:16]
 
         cached = load_cache_entry(cache_dir, cache_key)
@@ -296,6 +323,16 @@ def verify_repo(
         if verify_res.passed:
             entry = CacheEntry(
                 verdict="VERIFIED",
+                spec_hash=s_h,
+                impl_hash=i_h,
+                toolchain_hash=t_h,
+            )
+        elif getattr(verify_res, "timed_out", False):
+            retries_used = (cached.retries_used + 1) if cached else 0
+            entry = CacheEntry(
+                verdict="UNKNOWN",
+                trials_run=0,
+                retries_used=retries_used,
                 spec_hash=s_h,
                 impl_hash=i_h,
                 toolchain_hash=t_h,
@@ -350,12 +387,15 @@ def verify_repo(
 
     verified_count = sum(1 for r in reports if r.verdict == "VERIFIED")
     refuted_count = sum(1 for r in reports if r.verdict == "REFUTED")
+    spec_drift_count = sum(1 for r in reports if r.verdict == "SPEC_DRIFT")
     unknown_count = sum(1 for r in reports if r.verdict == "UNKNOWN")
     cached_count = sum(1 for r in reports if r.from_cache)
     fresh_count = len(reports) - cached_count
 
     if refuted_count > 0:
         exit_code = 1
+    elif spec_drift_count > 0:
+        exit_code = 4
     elif unknown_count > 0:
         exit_code = 2
     else:
@@ -371,23 +411,25 @@ def verify_repo(
         exit_code=exit_code,
         elapsed_seconds=round(time.monotonic() - t_start, 3),
         functions=reports,
+        spec_drift_count=spec_drift_count,
     )
 
 
 def _disambiguate_failure(fn: FunctionEntry, *, dafny_bin: Path | str | None = None):
     if fn.spec_path is not None and fn.spec_path.exists():
-        locked_draft = draft_spec_from_locked(load_locked_spec(fn.spec_path))
-        if locked_draft is not None:
-            try:
+        try:
+            locked_draft = draft_spec_from_locked(load_locked_spec(fn.spec_path))
+            if locked_draft is not None:
                 return fuzz_against_spec(fn.impl_path, locked_draft, dafny_bin=dafny_bin)
-            except Exception:
-                return None
+        except Exception as exc:
+            logger.warning("Spec-derived fuzzing failed for %s (%s): %s", fn.name, fn.impl_path, exc)
 
     sidecar = spec_path_for(fn.impl_path)
     if sidecar.exists():
         try:
             return fuzz(fn.impl_path, load_fuzz_spec(sidecar))
-        except Exception:
+        except Exception as exc:
+            logger.warning("Sidecar fuzzing failed for %s (%s): %s", fn.name, sidecar, exc)
             return None
     return None
 
@@ -412,19 +454,24 @@ def render_text_summary(report: RepoVerifyReport) -> str:
     lines: list[str] = []
     for fn in report.functions:
         src_tag = "cached" if fn.from_cache else f"verified ({', '.join(fn.change_reasons)})"
-        lines.append(f"  {fn.verdict:<8} {fn.name:<22} [{src_tag}] {fn.impl_path} ({fn.elapsed_seconds:.2f}s)")
+        lines.append(f"  {fn.verdict:<10} {fn.name:<22} [{src_tag}] {fn.impl_path} ({fn.elapsed_seconds:.2f}s)")
         if fn.detail:
-            lines.append(f"           -> {fn.detail}")
+            lines.append(f"             -> {fn.detail}")
+    drift_str = f", {report.spec_drift_count} SPEC_DRIFT" if report.spec_drift_count else ""
     lines.append(
         f"\nSummary: {report.verified_count}/{report.total} VERIFIED, "
-        f"{report.refuted_count} REFUTED, {report.unknown_count} UNKNOWN "
+        f"{report.refuted_count} REFUTED, {report.unknown_count} UNKNOWN{drift_str} "
         f"({report.cached_count} cached, {report.fresh_count} fresh) in {report.elapsed_seconds:.2f}s"
     )
     return "\n".join(lines)
 
 
 def render_markdown_summary(report: RepoVerifyReport) -> str:
-    status_badge = "PASS" if report.exit_code == 0 else ("REFUTED" if report.exit_code == 1 else "UNKNOWN")
+    status_badge = (
+        "PASS"
+        if report.exit_code == 0
+        else ("REFUTED" if report.exit_code == 1 else ("SPEC_DRIFT" if report.exit_code == 4 else "UNKNOWN"))
+    )
     lines = [
         f"### Witness Verification Report — **{status_badge}**",
         "",

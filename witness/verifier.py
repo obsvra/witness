@@ -11,14 +11,11 @@ harness described in DESIGN.md -- not handled here.
 
 from __future__ import annotations
 
-import os
-import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from witness.sanity_gate import DEFAULT_DAFNY_PATH, check_anti_cheat, run_dafny_audit
-
-DEFAULT_TOOLCHAIN_DAFNY_PATH = DEFAULT_DAFNY_PATH
+from witness.dafny_runner import DEFAULT_DAFNY_PATH, resolve_dafny_bin, run_dafny
+from witness.sanity_gate import check_anti_cheat, run_dafny_audit
 
 
 @dataclass(frozen=True)
@@ -26,6 +23,7 @@ class VerifyResult:
     passed: bool
     exit_code: int
     raw_output: str
+    timed_out: bool = False
 
 
 def verify(dfy_path: str | Path, dafny_bin: str | Path | None = None) -> VerifyResult:
@@ -34,10 +32,14 @@ def verify(dfy_path: str | Path, dafny_bin: str | Path | None = None) -> VerifyR
     dafny_bin resolution order: explicit argument, WITNESS_DAFNY_PATH
     env var, then the pinned toolchain path from witness-toolchain.lock.
     """
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_TOOLCHAIN_DAFNY_PATH
+    binary = resolve_dafny_bin(dafny_bin)
     src_path = Path(dfy_path)
-    source = src_path.read_text()
-    cheat = check_anti_cheat(source, backend="dafny")
+    try:
+        raw_source = src_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return VerifyResult(passed=False, exit_code=2, raw_output=f"Cannot read {src_path}: {exc}")
+
+    cheat = check_anti_cheat(raw_source, backend="dafny")
     if not cheat.passed:
         return VerifyResult(
             passed=False,
@@ -53,13 +55,10 @@ def verify(dfy_path: str | Path, dafny_bin: str | Path | None = None) -> VerifyR
             raw_output="\n".join(audit.format_errors()),
         )
 
-    result = subprocess.run(
-        [str(binary), "verify", str(src_path)],
-        capture_output=True,
-        text=True,
-    )
+    res = run_dafny("verify", [str(src_path)], dafny_bin=binary)
     return VerifyResult(
-        passed=result.returncode == 0,
-        exit_code=result.returncode,
-        raw_output=result.stdout + result.stderr,
+        passed=res.returncode == 0 and not res.timed_out,
+        exit_code=res.returncode,
+        raw_output=res.combined,
+        timed_out=res.timed_out,
     )

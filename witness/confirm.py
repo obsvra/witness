@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 from witness.critique import Finding
+from witness.dafny_runner import resolve_dafny_bin, verify_dafny_text
 from witness.draft import DraftSpec
 
 DEFAULT_LOG_PATH = Path(__file__).resolve().parent.parent / ".witness-logs" / "confirmations.jsonl"
@@ -42,7 +44,74 @@ def _logging_enabled() -> bool:
     return raw in ("true", "1", "yes", "on")
 
 
-def render_finding(spec: DraftSpec, finding: Finding) -> str:
+def check_output_uniqueness(
+    spec: DraftSpec,
+    finding: Finding,
+    *,
+    dafny_bin: Path | str | None = None,
+) -> bool | None:
+    """Check whether `spec` uniquely determines `finding.output` for `finding.inputs`.
+
+    Returns True if uniquely determined, False if multiple outputs satisfy
+    `spec` for that input (relational spec), or None if unchecked.
+    """
+    if finding.category == "C" or not finding.output:
+        return None
+    if any(p["name"] not in finding.inputs for p in spec.parameters):
+        return None
+
+    binary = resolve_dafny_bin(dafny_bin)
+    if not binary.exists():
+        return None
+
+    blocks: list[str] = []
+    for dt in spec.datatypes:
+        code = dt.get("dafny_code") if isinstance(dt, dict) else None
+        if code:
+            blocks.append(str(code).strip())
+    for fn in spec.helper_functions:
+        code = fn.get("dafny_code") if isinstance(fn, dict) else None
+        if code:
+            blocks.append(str(code).strip())
+
+    params = ", ".join(f"{p['name']}: {p['type']}" for p in spec.parameters)
+    ret_pat = re.compile(rf"\b{re.escape(spec.return_name)}\b")
+    lemma_lines = [
+        f"lemma WitnessOutputIsUnique({params}, witnessOut1: {spec.return_type}, witnessOut2: {spec.return_type})"
+    ]
+    for p in spec.parameters:
+        lemma_lines.append(f"  requires {p['name']} == {finding.inputs[p['name']]}")
+    for r in spec.requires:
+        lemma_lines.append(f"  requires {r}")
+    for e in spec.ensures:
+        lemma_lines.append(f"  requires {ret_pat.sub('witnessOut1', e)}")
+        lemma_lines.append(f"  requires {ret_pat.sub('witnessOut2', e)}")
+    lemma_lines.append("  ensures witnessOut1 == witnessOut2")
+    lemma_lines.append("{}")
+    blocks.append("\n".join(lemma_lines))
+
+    res = verify_dafny_text(
+        "\n\n".join(blocks) + "\n",
+        dafny_bin=binary,
+        timeout=30.0,
+        filename="uniqueness.dfy",
+    )
+    if res.returncode == 0 and not res.timed_out:
+        return True
+    if res.timed_out:
+        return None
+    combined = res.combined
+    if "could not be proved" in combined or "might not hold" in combined:
+        return False
+    return None
+
+
+def render_finding(
+    spec: DraftSpec,
+    finding: Finding,
+    *,
+    output_unique: bool | None = None,
+) -> str:
     call_args = ", ".join(f"{k}={v}" for k, v in finding.inputs.items())
     # `if finding.output:` deliberately, not `is not None` -- confirmed
     # live (2026-08-24) that a model can send category C findings with
@@ -51,6 +120,14 @@ def render_finding(spec: DraftSpec, finding: Finding) -> str:
     # but `is not None` alone rendered "Calling X() returns .", a real
     # UX bug, not a correctness one.
     if finding.output:
+        uniq = finding.output_unique if output_unique is None else output_unique
+        if uniq is False:
+            return (
+                f"Calling {spec.method_name}({call_args}) may return {finding.output} "
+                f"(note: the spec also permits other outputs for this input).\n"
+                f"{finding.human_concern}\n"
+                f"Does this match your intent?"
+            )
         return (
             f"Calling {spec.method_name}({call_args}) returns {finding.output}.\n"
             f"{finding.human_concern}\n"

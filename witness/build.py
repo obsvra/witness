@@ -37,7 +37,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from witness.build_native import build_cs_verified, build_go_verified, build_java_verified, build_rs_verified
-from witness.sanity_gate import DEFAULT_DAFNY_PATH, check_anti_cheat, run_dafny_audit
+from witness.contract_bind import check_contract_binding
+from witness.dafny_runner import DEFAULT_DAFNY_PATH, default_dafny_timeout, resolve_dafny_bin
+from witness.lock import load_locked_spec
+from witness.sanity_gate import check_anti_cheat, run_dafny_audit
 
 SUPPORTED_TARGETS = ("py", "js", "ts", "go", "cs", "rs", "java")
 DEFAULT_TOOLCHAIN_LOCK = Path(__file__).resolve().parent.parent / "witness-toolchain.lock"
@@ -833,6 +836,7 @@ def build_verified(
     dafny_bin: Path | str | None = None,
     lock_path: Path = DEFAULT_TOOLCHAIN_LOCK,
     signing_key: Path | str | None = None,
+    spec_path: Path | None = None,
 ) -> BuildResult:
     """Verify and compile `dfy_path` into a ready-to-use target-language artifact."""
     if target not in SUPPORTED_TARGETS:
@@ -841,7 +845,7 @@ def build_verified(
     dfy_path = Path(dfy_path)
     source = dfy_path.read_text()
     sig = parse_primary_signature(source, method_name=method_name)
-    resolved_out = Path(out_dir) if out_dir is not None else (dfy_path.parent.parent / "dist" / "verified")
+    resolved_out = Path(out_dir) if out_dir is not None else (Path.cwd() / "dist" / "verified")
     if signing_key is not None and not Path(signing_key).exists():
         return BuildResult(
             success=False,
@@ -851,7 +855,7 @@ def build_verified(
             error=f"Signing key not found: {signing_key}",
         )
 
-    # 1. Soundness gate: refuse to export any file containing cheating constructs.
+    # 1. Soundness & contract-binding gates.
     cheat = check_anti_cheat(source, backend="dafny")
     if not cheat.passed:
         return BuildResult(
@@ -862,7 +866,23 @@ def build_verified(
             error="Refusing to build unverified/cheating source:\n" + "\n".join(cheat.format_errors()),
         )
 
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
+    effective_spec: Path | None = Path(spec_path) if spec_path is not None else None
+    if effective_spec is None and dfy_path.parent.name == "src":
+        cand_lock = dfy_path.parent.parent / "specs" / f"{sig.method_name}.locked.json"
+        if cand_lock.exists():
+            effective_spec = cand_lock
+    if effective_spec is not None:
+        bind = check_contract_binding(source, load_locked_spec(effective_spec))
+        if not bind.matched:
+            return BuildResult(
+                success=False,
+                target=target,
+                method_name=sig.method_name,
+                out_dir=resolved_out,
+                error="SPEC_DRIFT — contract does not match locked spec:\n" + "\n".join(bind.violations),
+            )
+
+    binary = resolve_dafny_bin(dafny_bin)
     audit = run_dafny_audit(dfy_path, dafny_bin=binary)
     if not audit.passed:
         return BuildResult(
@@ -944,7 +964,7 @@ def build_verified(
         else:
             cmd = [str(binary), "build", f"--target:{target}", str(dfy_path), "--output", str(tmp_out)]
 
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=default_dafny_timeout())
         if proc.returncode != 0:
             err = (proc.stdout + "\n" + proc.stderr).strip()
             return BuildResult(

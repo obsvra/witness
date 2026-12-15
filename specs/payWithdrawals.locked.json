@@ -5,5 +5,85 @@
   "spec_text": "function remainingBalance(requests: seq<nat>, balance: nat, i: int): nat\n  requires 0 <= i <= |requests|\n  decreases i\n{\n  if i == 0 then balance\n  else\n    var prevRemaining := remainingBalance(requests, balance, i-1);\n    if prevRemaining >= requests[i-1] then prevRemaining - requests[i-1] else 0\n}\n\nmethod payWithdrawals(requests: seq<nat>, balance: nat) returns (result: seq<nat>)\n  ensures |result| == |requests|\n  ensures forall i :: 0 <= i < |requests| ==> result[i] <= requests[i]\n  ensures forall i :: 0 <= i < |requests| ==> result[i] == (if remainingBalance(requests, balance, i) >= requests[i] then requests[i] else remainingBalance(requests, balance, i))\n{\n  // implementation goes here -- stage [6], not this stage\n}",
   "content_hash": "0a165238a3711ed8f64ab97d2ba0bf542f1f134f8df036563d09aade97281650",
   "confirmed_at": "2026-08-24T20:44:41.177849+00:00",
-  "finding_count": 5
+  "finding_count": 5,
+  "depends_on": [],
+  "confirmations": [
+    {
+      "inputs": {},
+      "output": null,
+      "human_concern": "A human might expect withdrawal amounts to support decimal currency or want confirmation that negative requests (e.g., refunds) are intentionally out of scope.",
+      "category": "C",
+      "accepted": true,
+      "note": null
+    },
+    {
+      "inputs": {},
+      "output": null,
+      "human_concern": "A human reviewer might consider the recursive definition of `remainingBalance` an implementation leak; a pure spec might prefer to state the postcondition without exposing the step-by-step balance computation.",
+      "category": "C",
+      "accepted": true,
+      "note": null
+    },
+    {
+      "inputs": {
+        "requests": "[]",
+        "balance": "100"
+      },
+      "output": "[]",
+      "human_concern": "An empty request list is a degenerate but valid edge case; a human should confirm that returning an empty payout list (rather than an error) matches business expectations.",
+      "category": "B",
+      "accepted": true,
+      "note": null
+    },
+    {
+      "inputs": {
+        "requests": "[10, 20]",
+        "balance": "0"
+      },
+      "output": "[0, 0]",
+      "human_concern": "Zero available balance is a realistic scenario; a human should verify that silently paying nothing to every request (vs. signaling insufficient funds) is the desired behavior.",
+      "category": "B",
+      "accepted": true,
+      "note": null
+    },
+    {
+      "inputs": {
+        "requests": "[0, 10]",
+        "balance": "5"
+      },
+      "output": "[0, 5]",
+      "human_concern": "A withdrawal request of zero is odd but allowed by `nat`; a human should decide whether zero-amount requests should be treated as no-ops (as the spec does) or rejected as invalid.",
+      "category": "B",
+      "accepted": true,
+      "note": null
+    }
+  ],
+  "draft_spec": {
+    "method_name": "payWithdrawals",
+    "parameters": [
+      {
+        "name": "requests",
+        "type": "seq<nat>"
+      },
+      {
+        "name": "balance",
+        "type": "nat"
+      }
+    ],
+    "return_name": "result",
+    "return_type": "seq<nat>",
+    "requires": [],
+    "ensures": [
+      "|result| == |requests|",
+      "forall i :: 0 <= i < |requests| ==> result[i] <= requests[i]",
+      "forall i :: 0 <= i < |requests| ==> result[i] == (if remainingBalance(requests, balance, i) >= requests[i] then requests[i] else remainingBalance(requests, balance, i))"
+    ],
+    "helper_functions": [
+      {
+        "name": "remainingBalance",
+        "dafny_code": "function remainingBalance(requests: seq<nat>, balance: nat, i: int): nat\n  requires 0 <= i <= |requests|\n  decreases i\n{\n  if i == 0 then balance\n  else\n    var prevRemaining := remainingBalance(requests, balance, i-1);\n    if prevRemaining >= requests[i-1] then prevRemaining - requests[i-1] else 0\n}"
+      }
+    ],
+    "datatypes": []
+  }
 }

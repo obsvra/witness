@@ -34,12 +34,25 @@ if [[ -x "${TOOLCHAIN_DIR}/dafny/dafny" ]]; then
   fi
 fi
 
+EXPECTED_SHA="$(python3 -c "import tomllib; print(tomllib.load(open('${LOCK_FILE}', 'rb')).get('checksums', {}).get('${ASSET}', ''))")"
 URL="https://github.com/dafny-lang/dafny/releases/download/v${DAFNY_VERSION}/${ASSET}"
 TMP_ZIP="$(mktemp /tmp/witness-dafny-XXXXXX.zip)"
 trap 'rm -f "${TMP_ZIP}"' EXIT
 
 echo "Fetching pinned Dafny ${DAFNY_VERSION} (${ASSET})..."
 curl -fsSL -o "${TMP_ZIP}" "${URL}"
+
+if [[ -z "${EXPECTED_SHA}" ]]; then
+  echo "Error: missing SHA-256 checksum for ${ASSET} in ${LOCK_FILE}." >&2
+  exit 1
+fi
+
+ACTUAL_SHA="$(python3 -c "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())" "${TMP_ZIP}")"
+if [[ "${ACTUAL_SHA}" != "${EXPECTED_SHA}" ]]; then
+  echo "Error: SHA-256 mismatch for ${ASSET} (expected ${EXPECTED_SHA}, got ${ACTUAL_SHA})." >&2
+  exit 1
+fi
+echo "Verified SHA-256 (${EXPECTED_SHA})."
 
 rm -rf "${TOOLCHAIN_DIR}/dafny"
 mkdir -p "${TOOLCHAIN_DIR}"
