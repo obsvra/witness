@@ -16,7 +16,9 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_DAFNY_PATH = Path(__file__).resolve().parent.parent / ".toolchain" / "dafny" / "dafny"
+from witness.sanity_gate import DEFAULT_DAFNY_PATH, check_anti_cheat, run_dafny_audit
+
+DEFAULT_TOOLCHAIN_DAFNY_PATH = DEFAULT_DAFNY_PATH
 
 
 @dataclass(frozen=True)
@@ -32,9 +34,27 @@ def verify(dfy_path: str | Path, dafny_bin: str | Path | None = None) -> VerifyR
     dafny_bin resolution order: explicit argument, WITNESS_DAFNY_PATH
     env var, then the pinned toolchain path from witness-toolchain.lock.
     """
-    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
+    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_TOOLCHAIN_DAFNY_PATH
+    src_path = Path(dfy_path)
+    source = src_path.read_text()
+    cheat = check_anti_cheat(source, backend="dafny")
+    if not cheat.passed:
+        return VerifyResult(
+            passed=False,
+            exit_code=1,
+            raw_output="\n".join(cheat.format_errors()),
+        )
+
+    audit = run_dafny_audit(src_path, dafny_bin=binary)
+    if not audit.passed:
+        return VerifyResult(
+            passed=False,
+            exit_code=1,
+            raw_output="\n".join(audit.format_errors()),
+        )
+
     result = subprocess.run(
-        [str(binary), "verify", str(dfy_path)],
+        [str(binary), "verify", str(src_path)],
         capture_output=True,
         text=True,
     )

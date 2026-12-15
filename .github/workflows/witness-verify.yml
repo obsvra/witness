@@ -95,8 +95,12 @@ jobs:
             --type https://witness.obsvra.com/attestation/build/v1
 
       - name: Run incremental verification gate
+        shell: bash
         run: |
+          set -uo pipefail
           witness verify --all --format markdown | tee witness-report.md
+          exit_code=${PIPESTATUS[0]}
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             cat witness-report.md >> "$GITHUB_STEP_SUMMARY"
           fi
+          exit "$exit_code"

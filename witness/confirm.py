@@ -15,13 +15,10 @@ MVP scope: reject halts the pipeline immediately and reports why,
 rather than looping back to stage [1] for an automatic redraft -- a
 more mature, UI-driven flow can do that later, not this one.
 
-Confirmation decisions are logged by default (WITNESS_LOG_CONFIRMATIONS,
-default enabled) -- deliberately the opposite of what a real production
-run should default to, since during development/training the whole
-point is collecting this data (DESIGN.md's Model selection section:
-confirm/reject decisions are what would eventually justify fine-tuning
-stage [2]). Flip the default once there's an actual dev/production
-distinction to switch on.
+Confirmation decisions are NOT logged to disk by default
+(WITNESS_LOG_CONFIRMATIONS defaults to disabled / false) to protect
+sensitive prompts and codebase details. Set WITNESS_LOG_CONFIRMATIONS=true
+to opt in to local JSONL logging.
 """
 
 from __future__ import annotations
@@ -41,8 +38,8 @@ _ACCEPT_TOKENS = ("y", "yes")
 
 
 def _logging_enabled() -> bool:
-    raw = os.environ.get("WITNESS_LOG_CONFIRMATIONS", "true").strip().lower()
-    return raw not in ("false", "0", "no", "off")
+    raw = os.environ.get("WITNESS_LOG_CONFIRMATIONS", "false").strip().lower()
+    return raw in ("true", "1", "yes", "on")
 
 
 def render_finding(spec: DraftSpec, finding: Finding) -> str:

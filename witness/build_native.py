@@ -325,7 +325,7 @@ def _render_go_wrapper(
     else:
         body = f"\tcompiled.Companion_Default___.{sig.method_name}({call_args})"
 
-    return f"""// Formally verified `{go_fn}` exported by Witness.
+    return f"""// Formally verified against its Dafny contract (`{go_fn}`) exported by Witness.
 // Source:    {source_name} (sha256:{source_sha256[:16]})
 // Toolchain: {toolchain}
 package {pkg_name}
@@ -643,7 +643,7 @@ def _render_cs_wrapper(
     else:
         body = f"      _module.__default.{sig.method_name}({call_args});"
 
-    return f"""// Formally verified `{cs_method}` exported by Witness.
+    return f"""// Formally verified against its Dafny contract (`{cs_method}`) exported by Witness.
 // Source:    {source_name} (sha256:{source_sha256[:16]})
 // Toolchain: {toolchain}
 
@@ -1022,7 +1022,7 @@ def _render_rs_wrapper(
 
     ffi_block, c_header = _render_rs_c_ffi(sig)
 
-    lib_rs = f"""//! Formally verified `{sig.python_name}` exported by Witness.
+    lib_rs = f"""//! Formally verified against its Dafny contract (`{sig.python_name}`) exported by Witness.
 //! Source:    {source_name} (sha256:{source_sha256[:16]})
 //! Toolchain: {toolchain}
 
@@ -1423,7 +1423,7 @@ def _render_java_wrapper(
     else:
         body = f"    {internal_pkg}.__default.{sig.method_name}({call_args});"
 
-    return f"""// Formally verified `{class_name}` exported by Witness.
+    return f"""// Formally verified against its Dafny contract (`{class_name}`) exported by Witness.
 // Source:    {source_name} (sha256:{source_sha256[:16]})
 // Toolchain: {toolchain}
 

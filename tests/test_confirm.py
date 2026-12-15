@@ -111,18 +111,37 @@ class TestConfirmFindings(unittest.TestCase):
 
 
 class TestLogging(unittest.TestCase):
+    def test_no_log_written_by_default(self):
+        prev = os.environ.pop("WITNESS_LOG_CONFIRMATIONS", None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                log_path = Path(tmp) / "log.jsonl"
+                confirm_findings(SPEC, [FINDING_WITH_OUTPUT], ask=_scripted_ask(["y"]), log_path=log_path)
+                self.assertFalse(log_path.exists())
+        finally:
+            if prev is not None:
+                os.environ["WITNESS_LOG_CONFIRMATIONS"] = prev
+
     def test_logs_jsonl_record_when_enabled(self):
-        os.environ.pop("WITNESS_LOG_CONFIRMATIONS", None)  # default: enabled
-        with tempfile.TemporaryDirectory() as tmp:
-            log_path = Path(tmp) / "log.jsonl"
-            confirm_findings(SPEC, [FINDING_WITH_OUTPUT], ask=_scripted_ask(["y"]), log_path=log_path)
-            self.assertTrue(log_path.exists())
-            record = json.loads(log_path.read_text().splitlines()[0])
-            self.assertEqual(record["method_name"], "SplitPayment")
-            self.assertTrue(record["accepted"])
-            self.assertEqual(record["finding"]["category"], "B")
+        prev = os.environ.get("WITNESS_LOG_CONFIRMATIONS")
+        os.environ["WITNESS_LOG_CONFIRMATIONS"] = "true"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                log_path = Path(tmp) / "log.jsonl"
+                confirm_findings(SPEC, [FINDING_WITH_OUTPUT], ask=_scripted_ask(["y"]), log_path=log_path)
+                self.assertTrue(log_path.exists())
+                record = json.loads(log_path.read_text().splitlines()[0])
+                self.assertEqual(record["method_name"], "SplitPayment")
+                self.assertTrue(record["accepted"])
+                self.assertEqual(record["finding"]["category"], "B")
+        finally:
+            if prev is None:
+                os.environ.pop("WITNESS_LOG_CONFIRMATIONS", None)
+            else:
+                os.environ["WITNESS_LOG_CONFIRMATIONS"] = prev
 
     def test_no_log_written_when_disabled(self):
+        prev = os.environ.get("WITNESS_LOG_CONFIRMATIONS")
         os.environ["WITNESS_LOG_CONFIRMATIONS"] = "false"
         try:
             with tempfile.TemporaryDirectory() as tmp:
@@ -130,7 +149,10 @@ class TestLogging(unittest.TestCase):
                 confirm_findings(SPEC, [FINDING_WITH_OUTPUT], ask=_scripted_ask(["y"]), log_path=log_path)
                 self.assertFalse(log_path.exists())
         finally:
-            del os.environ["WITNESS_LOG_CONFIRMATIONS"]
+            if prev is None:
+                os.environ.pop("WITNESS_LOG_CONFIRMATIONS", None)
+            else:
+                os.environ["WITNESS_LOG_CONFIRMATIONS"] = prev
 
 
 if __name__ == "__main__":

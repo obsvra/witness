@@ -53,7 +53,7 @@ from witness.build import (
     parse_datatypes,
     parse_primary_signature,
 )
-from witness.sanity_gate import DEFAULT_DAFNY_PATH, check_anti_cheat
+from witness.sanity_gate import DEFAULT_DAFNY_PATH, check_anti_cheat, run_dafny_audit
 
 BUNDLE_FORMAT_VERSION = "1"
 SIGSTORE_BUNDLE_MEDIA_TYPE = "application/vnd.dev.sigstore.bundle.v0.3+json"
@@ -1420,6 +1420,14 @@ def build_jvm_bundle(
                     error="Anti-cheat gate refused bundle:\n" + "\n".join(ac.format_errors()),
                 )
 
+            aud = run_dafny_audit(dfy_path, dafny_bin=binary)
+            if not aud.passed:
+                return BundleResult(
+                    success=False,
+                    bundle_dir=resolved_out,
+                    error="Dafny audit gate refused bundle:\n" + "\n".join(aud.format_errors()),
+                )
+
             sig = parse_primary_signature(raw_source)
             pkg_slug = sig.python_name
             if pkg_slug in seen_packages:
@@ -2200,6 +2208,15 @@ def build_dotnet_bundle(
                     runtime="dotnet",
                     bundle_dir=resolved_out,
                     error="Anti-cheat gate refused bundle:\n" + "\n".join(ac.format_errors()),
+                )
+
+            aud = run_dafny_audit(dfy_path, dafny_bin=binary)
+            if not aud.passed:
+                return BundleResult(
+                    success=False,
+                    runtime="dotnet",
+                    bundle_dir=resolved_out,
+                    error="Dafny audit gate refused bundle:\n" + "\n".join(aud.format_errors()),
                 )
 
             sig = parse_primary_signature(raw_source)

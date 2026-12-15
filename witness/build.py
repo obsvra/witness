@@ -37,7 +37,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from witness.build_native import build_cs_verified, build_go_verified, build_java_verified, build_rs_verified
-from witness.sanity_gate import DEFAULT_DAFNY_PATH, check_anti_cheat
+from witness.sanity_gate import DEFAULT_DAFNY_PATH, check_anti_cheat, run_dafny_audit
 
 SUPPORTED_TARGETS = ("py", "js", "ts", "go", "cs", "rs", "java")
 DEFAULT_TOOLCHAIN_LOCK = Path(__file__).resolve().parent.parent / "witness-toolchain.lock"
@@ -473,7 +473,7 @@ def _render_python_wrapper(
     dt_block, dt_exports = _render_python_datatypes(sig.datatypes)
     all_exports = [sig.python_name, *dt_exports]
 
-    return f'''"""Formally verified `{sig.python_name}` exported by Witness.
+    return f'''"""Formally verified against its Dafny contract (`{sig.python_name}`) exported by Witness.
 
 Source:    {source_name} (sha256:{source_sha256[:16]})
 Toolchain: {toolchain}
@@ -666,7 +666,7 @@ def _render_ts_declarations(
 ) -> str:
     dt_names = {dt.name for dt in sig.datatypes}
     lines = [
-        f"// Formally verified TypeScript declarations for `{sig.js_name}` exported by Witness.",
+        f"// Formally verified TypeScript declarations against Dafny contract (`{sig.js_name}`) exported by Witness.",
         f"// Source:    {source_name} (sha256:{source_sha256[:16]})",
         f"// Toolchain: {toolchain}",
         "",
@@ -768,7 +768,7 @@ def _render_js_wrapper(
     ret_conv = _js_from_dafny_expr("raw", sig.return_type, dt_map)
     dt_helpers = _render_js_datatypes(sig.datatypes)
 
-    return f"""// Formally verified `{sig.js_name}` exported by Witness.
+    return f"""// Formally verified against its Dafny contract (`{sig.js_name}`) exported by Witness.
 // Source:    {source_name} (sha256:{source_sha256[:16]})
 // Toolchain: {toolchain}
 
@@ -863,6 +863,15 @@ def build_verified(
         )
 
     binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
+    audit = run_dafny_audit(dfy_path, dafny_bin=binary)
+    if not audit.passed:
+        return BuildResult(
+            success=False,
+            target=target,
+            method_name=sig.method_name,
+            out_dir=resolved_out,
+            error="Refusing to build file with dafny audit findings:\n" + "\n".join(audit.format_errors()),
+        )
     source_sha = hashlib.sha256(source.encode()).hexdigest()
     toolchain = _toolchain_label(lock_path)
 

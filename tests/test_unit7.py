@@ -117,11 +117,23 @@ class TestCache3PartAndLockRoundTrip(unittest.TestCase):
             self.assertEqual(list(cache_dir.glob("*.tmp")), [])
 
     def test_locked_spec_roundtrips_draft_spec_and_loads_legacy_files(self):
-        legacy = load_locked_spec(REPO_ROOT / "specs" / "SplitPayment.locked.json")
-        self.assertEqual(legacy.method_name, "SplitPayment")
-        self.assertIsNone(draft_spec_from_locked(legacy))
-
         with tempfile.TemporaryDirectory() as tmp:
+            legacy_path = Path(tmp) / "LegacySplit.locked.json"
+            legacy_path.write_text(
+                '{\n'
+                '  "method_name": "SplitPayment",\n'
+                '  "requirement": "legacy split payment",\n'
+                '  "backend": "dafny",\n'
+                '  "spec_text": "method SplitPayment(N: nat, k: nat) returns (shares: seq<nat>)",\n'
+                '  "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",\n'
+                '  "confirmed_at": "2026-08-24T00:00:00+00:00",\n'
+                '  "finding_count": 0\n'
+                '}\n'
+            )
+            legacy = load_locked_spec(legacy_path)
+            self.assertEqual(legacy.method_name, "SplitPayment")
+            self.assertIsNone(draft_spec_from_locked(legacy))
+
             locked = lock_spec(SPLIT_PAYMENT_SPEC, "split payment", ConfirmationResult(all_accepted=True))
             path = write_locked_spec(locked, specs_dir=Path(tmp))
             reloaded = load_locked_spec(path)

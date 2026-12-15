@@ -123,21 +123,28 @@ def _tax_mock_verifier(spec: DraftSpec, finding: Finding) -> Finding:
 
 class TestFeedbackCaptureAndFiltering(unittest.TestCase):
     def test_collect_feedback_records_note_in_decision_and_jsonl(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            log_path = Path(tmp) / "confirmations.jsonl"
-            os.environ.pop("WITNESS_LOG_CONFIRMATIONS", None)
-            result = confirm_findings(
-                PROGRESSIVE_TAX_SPEC,
-                [MARGINAL_10001_FINDING],
-                ask=_scripted_ask(["n", "Should be cliff-style: flat 20% on full income"]),
-                log_path=log_path,
-                collect_feedback=True,
-            )
-            self.assertFalse(result.all_accepted)
-            self.assertEqual(result.rejection_note, "Should be cliff-style: flat 20% on full income")
-            self.assertEqual(result.decisions[0].note, "Should be cliff-style: flat 20% on full income")
-            record = json.loads(log_path.read_text().splitlines()[0])
-            self.assertEqual(record["note"], "Should be cliff-style: flat 20% on full income")
+        prev = os.environ.get("WITNESS_LOG_CONFIRMATIONS")
+        os.environ["WITNESS_LOG_CONFIRMATIONS"] = "true"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                log_path = Path(tmp) / "confirmations.jsonl"
+                result = confirm_findings(
+                    PROGRESSIVE_TAX_SPEC,
+                    [MARGINAL_10001_FINDING],
+                    ask=_scripted_ask(["n", "Should be cliff-style: flat 20% on full income"]),
+                    log_path=log_path,
+                    collect_feedback=True,
+                )
+                self.assertFalse(result.all_accepted)
+                self.assertEqual(result.rejection_note, "Should be cliff-style: flat 20% on full income")
+                self.assertEqual(result.decisions[0].note, "Should be cliff-style: flat 20% on full income")
+                record = json.loads(log_path.read_text().splitlines()[0])
+                self.assertEqual(record["note"], "Should be cliff-style: flat 20% on full income")
+        finally:
+            if prev is None:
+                os.environ.pop("WITNESS_LOG_CONFIRMATIONS", None)
+            else:
+                os.environ["WITNESS_LOG_CONFIRMATIONS"] = prev
 
     def test_filter_skips_nitpicks_and_already_accepted_duplicates(self):
         nitpick = Finding(

@@ -66,18 +66,23 @@ _DAFNY_ANTI_CHEAT_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
     ),
     (
         "axiom",
-        re.compile(r"\{\s*:axiom\b"),
-        "Forbidden `{:axiom}` attribute introduces an unproven assumption.",
+        re.compile(r"\{\s*:axiom\b|@Axiom\b"),
+        "Forbidden `{:axiom}` or `@Axiom` attribute introduces an unproven assumption.",
     ),
     (
         "verify_false",
-        re.compile(r"\{\s*:verify\s+false\s*\}"),
-        "Forbidden `{:verify false}` attribute disables formal verification.",
+        re.compile(r"\{\s*:verify\s*(?:\(\s*false\s*\)|false)\s*\}|@Verify\s*\(\s*false\s*\)"),
+        "Forbidden `{:verify false}` or `@Verify(false)` attribute disables formal verification.",
+    ),
+    (
+        "verify_only",
+        re.compile(r"\{\s*:only\b|@VerifyOnly\b"),
+        "Forbidden `{:only}` or `@VerifyOnly` attribute skips verification of other declarations.",
     ),
     (
         "extern",
-        re.compile(r"\{\s*:extern\b"),
-        "Forbidden `{:extern}` attribute skips body verification.",
+        re.compile(r"\{\s*:extern\b|@Extern\b"),
+        "Forbidden `{:extern}` or `@Extern` attribute skips body verification.",
     ),
     (
         "expect",
@@ -243,6 +248,25 @@ def strip_comments_and_strings(source: str, backend: str = "dafny") -> str:
                 else:
                     out.append("\n" if c == "\n" else " ")
                     i += 1
+        elif ch == "'" and (i == 0 or not (source[i - 1].isalnum() or source[i - 1] == "_")):
+            # Character literal ('a', '\'', '"', '\u0027') rather than identifier prime (x')
+            j = i + 1
+            closed_char = False
+            while j < n and source[j] != "\n" and (j - i) <= 10:
+                if source[j] == "\\" and j + 1 < n and source[j + 1] != "\n":
+                    j += 2
+                    continue
+                if source[j] == "'":
+                    closed_char = True
+                    j += 1
+                    break
+                j += 1
+            if closed_char:
+                out.extend(" " for _ in range(j - i))
+                i = j
+            else:
+                out.append(ch)
+                i += 1
         elif ch == '"':
             out.append(" ")
             i += 1
@@ -265,6 +289,100 @@ def strip_comments_and_strings(source: str, backend: str = "dafny") -> str:
     return "".join(out)
 
 
+_AUDIT_FINDINGS_RE = re.compile(r"Dafny auditor completed with (\d+) findings")
+
+
+def run_dafny_audit(
+    dfy_path: Path | str,
+    *,
+    dafny_bin: Path | str | None = None,
+    timeout: float = 60.0,
+) -> AntiCheatResult:
+    """Run ``dafny audit`` and fail closed on any finding or execution error."""
+    binary = dafny_bin or os.environ.get("WITNESS_DAFNY_PATH") or DEFAULT_DAFNY_PATH
+    try:
+        proc = subprocess.run(
+            [str(binary), "audit", str(dfy_path)],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return AntiCheatResult(
+            passed=False,
+            violations=[
+                AntiCheatViolation(
+                    rule="dafny_audit",
+                    line=1,
+                    snippet=str(dfy_path),
+                    message=f"dafny audit failed to run: {exc}",
+                )
+            ],
+        )
+
+    combined = (proc.stdout or "") + (proc.stderr or "")
+    match = _AUDIT_FINDINGS_RE.search(combined)
+    if proc.returncode != 0 or match is None:
+        detail = combined.strip() or f"exit code {proc.returncode}"
+        return AntiCheatResult(
+            passed=False,
+            violations=[
+                AntiCheatViolation(
+                    rule="dafny_audit",
+                    line=1,
+                    snippet=str(dfy_path),
+                    message=f"dafny audit did not complete cleanly: {detail}",
+                )
+            ],
+        )
+
+    count = int(match.group(1))
+    if count == 0:
+        return AntiCheatResult(passed=True, violations=[])
+
+    violations: list[AntiCheatViolation] = []
+    for raw_line in combined.splitlines():
+        line = raw_line.strip()
+        if not line or "Dafny auditor completed with" in line or "did not attempt verification" in line:
+            continue
+        if "Warning:" in line or "Error:" in line or "Trust:" in line:
+            line_num = 1
+            m_line = re.search(r"\((\d+),\d+\):", line)
+            if m_line:
+                line_num = int(m_line.group(1))
+            violations.append(
+                AntiCheatViolation(
+                    rule="dafny_audit",
+                    line=line_num,
+                    snippet=line,
+                    message=f"dafny audit flagged potential verification bypass ({line})",
+                )
+            )
+    if not violations:
+        violations.append(
+            AntiCheatViolation(
+                rule="dafny_audit",
+                line=1,
+                snippet=str(dfy_path),
+                message=f"dafny audit reported {count} finding(s).",
+            )
+        )
+    return AntiCheatResult(passed=False, violations=violations)
+
+
+def run_dafny_audit_text(
+    source: str,
+    *,
+    dafny_bin: Path | str | None = None,
+    timeout: float = 60.0,
+) -> AntiCheatResult:
+    """Run ``dafny audit`` on a temporary file containing ``source``."""
+    with tempfile.TemporaryDirectory(prefix="witness_audit_") as tmp:
+        tmp_dfy = Path(tmp) / "audit_target.dfy"
+        tmp_dfy.write_text(source, encoding="utf-8")
+        return run_dafny_audit(tmp_dfy, dafny_bin=dafny_bin, timeout=timeout)
+
+
 def check_anti_cheat(source: str, backend: str = "dafny") -> AntiCheatResult:
     """Reject specs or implementations containing verification-cheating constructs."""
     sanitized = strip_comments_and_strings(source, backend=backend)
@@ -285,6 +403,7 @@ def check_anti_cheat(source: str, backend: str = "dafny") -> AntiCheatResult:
                 )
             )
 
+    violations.sort(key=lambda v: (v.line, v.rule))
     violations.sort(key=lambda v: (v.line, v.rule))
     return AntiCheatResult(passed=not violations, violations=violations)
 

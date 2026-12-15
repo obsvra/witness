@@ -2,8 +2,40 @@
   "method_name": "SplitPayment",
   "requirement": "split a payment of N cents evenly across k recipients, no cent lost or gained, no recipient shorted more than any other",
   "backend": "dafny",
-  "spec_text": "function Sum(s: seq<int>): int\n{\n  if |s| == 0 then 0 else s[0] + Sum(s[1..])\n}\n\nmethod SplitPayment(N: int, k: int) returns (shares: seq<int>)\n  requires N >= 0\n  requires k >= 1\n  ensures |shares| == k\n  ensures Sum(shares) == N\n  ensures forall i :: 0 <= i < k ==> shares[i] >= 0\n  ensures forall i, j :: 0 <= i < k && 0 <= j < k ==> (shares[i] - shares[j] <= 1 && shares[j] - shares[i] <= 1)\n  ensures forall i :: 0 <= i < k ==> shares[i] == N / k || shares[i] == N / k + 1\n{\n  // implementation goes here -- stage [6], not this stage\n}",
-  "content_hash": "675f83cafbca831919c69ddab8313565a19cb8c01bf72efc2eb3d313ee81cee8",
-  "confirmed_at": "2026-08-24T17:58:39.673562+00:00",
-  "finding_count": 5
+  "spec_text": "function SumSeq(s: seq<nat>): nat\n{\n  if |s| == 0 then 0 else s[0] + SumSeq(s[1..])\n}\n\nmethod SplitPayment(totalCents: nat, numRecipients: nat) returns (shares: seq<nat>)\n  requires numRecipients > 0\n  ensures |shares| == numRecipients\n  ensures SumSeq(shares) == totalCents\n  ensures forall i, j :: 0 <= i < numRecipients && 0 <= j < numRecipients ==> shares[i] <= shares[j] + 1\n{\n  // implementation goes here -- stage [6], not this stage\n}",
+  "content_hash": "ea12adc5f3254fdd1ac5452c77c8bee5dd9206c0d6024e852d2ca0e41e8f042b",
+  "confirmed_at": "2026-12-15T22:15:00+00:00",
+  "finding_count": 0,
+  "depends_on": [],
+  "draft_spec": {
+    "method_name": "SplitPayment",
+    "parameters": [
+      {
+        "name": "totalCents",
+        "type": "nat"
+      },
+      {
+        "name": "numRecipients",
+        "type": "nat"
+      }
+    ],
+    "return_name": "shares",
+    "return_type": "seq<nat>",
+    "requires": [
+      "numRecipients > 0"
+    ],
+    "ensures": [
+      "|shares| == numRecipients",
+      "SumSeq(shares) == totalCents",
+      "forall i, j :: 0 <= i < numRecipients && 0 <= j < numRecipients ==> shares[i] <= shares[j] + 1"
+    ],
+    "helper_functions": [
+      {
+        "name": "SumSeq",
+        "dafny_code": "function SumSeq(s: seq<nat>): nat\n{\n  if |s| == 0 then 0 else s[0] + SumSeq(s[1..])\n}"
+      }
+    ],
+    "datatypes": []
+  },
+  "confirmations": []
 }

@@ -26,7 +26,7 @@ from typing import Any
 
 from witness.draft import DraftSpec
 from witness.llm import StructuredRequest, call_structured, resolve_stage_config
-from witness.sanity_gate import check_anti_cheat
+from witness.sanity_gate import check_anti_cheat, run_dafny_audit_text
 
 DEFAULT_MODEL = "claude-sonnet-5"
 DEFAULT_DAFNY_PATH = Path(__file__).resolve().parent.parent / ".toolchain" / "dafny" / "dafny"
@@ -184,6 +184,11 @@ def implement_and_verify(
             if not cheat_result.passed:
                 previous_attempt = dfy_text
                 previous_error = "\n".join(cheat_result.format_errors())
+                continue
+            audit_result = run_dafny_audit_text(dfy_text, dafny_bin=dafny_bin)
+            if not audit_result.passed:
+                previous_attempt = dfy_text
+                previous_error = "\n".join(audit_result.format_errors())
                 continue
 
         passed, output = _verify_text(dfy_text, dafny_bin)

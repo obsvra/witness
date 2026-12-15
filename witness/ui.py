@@ -764,7 +764,66 @@ def make_handler(state: WitnessUIState) -> type[BaseHTTPRequestHandler]:
                 raise ValueError("JSON request body must be an object")
             return data
 
+        def _check_request_origin_and_host(self, *, require_json_ct: bool = False) -> bool:
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if not host_hdr:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Missing Host header"})
+                return False
+
+            bind_host, actual_port = self.server.server_address[:2]
+            bind_lower = str(bind_host).lower()
+            allowed_hosts = {
+                f"127.0.0.1:{actual_port}",
+                f"localhost:{actual_port}",
+                f"[::1]:{actual_port}",
+            }
+            if actual_port in (80, 443):
+                allowed_hosts.update({"127.0.0.1", "localhost", "[::1]"})
+            if bind_lower not in ("", "0.0.0.0", "::", "127.0.0.1", "localhost"):
+                allowed_hosts.add(f"{bind_lower}:{actual_port}")
+                if actual_port in (80, 443):
+                    allowed_hosts.add(bind_lower)
+
+            extra_hosts = os.environ.get("WITNESS_ALLOWED_HOSTS", "").strip()
+            if extra_hosts:
+                for raw_h in extra_hosts.split(","):
+                    h = raw_h.strip().lower()
+                    if not h:
+                        continue
+                    allowed_hosts.add(h)
+                    if ":" not in h:
+                        allowed_hosts.add(f"{h}:{actual_port}")
+
+            is_wildcard_bind = bind_lower in ("0.0.0.0", "::") and not extra_hosts
+            if not is_wildcard_bind and host_hdr not in allowed_hosts:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": f"Forbidden Host header: {host_hdr}"})
+                return False
+
+            origin_hdr = (self.headers.get("Origin") or "").strip()
+            if origin_hdr:
+                parsed_orig = urllib.parse.urlparse(origin_hdr)
+                orig_netloc = parsed_orig.netloc.lower()
+                if parsed_orig.scheme not in ("http", "https") or orig_netloc != host_hdr:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": f"Cross-origin request rejected: {origin_hdr}"})
+                    return False
+                if not is_wildcard_bind and orig_netloc not in allowed_hosts:
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": f"Forbidden Origin header: {origin_hdr}"})
+                    return False
+
+            if require_json_ct:
+                raw_ct = (self.headers.get("Content-Type") or "").strip()
+                media_type = raw_ct.split(";", 1)[0].strip().lower()
+                if media_type != "application/json":
+                    self._send_json(
+                        HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                        {"error": "POST requests must use Content-Type: application/json"},
+                    )
+                    return False
+            return True
+
         def do_GET(self) -> None:  # noqa: N802
+            if not self._check_request_origin_and_host(require_json_ct=False):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
@@ -816,6 +875,8 @@ def make_handler(state: WitnessUIState) -> type[BaseHTTPRequestHandler]:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._check_request_origin_and_host(require_json_ct=True):
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             try:

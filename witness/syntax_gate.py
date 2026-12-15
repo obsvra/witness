@@ -35,6 +35,7 @@ from witness.sanity_gate import (
     check_anti_cheat,
     check_non_vacuity,
     classify_dafny_diagnostics,
+    run_dafny_audit,
 )
 
 DEFAULT_MAX_DRAFT_ATTEMPTS = 3
@@ -130,15 +131,24 @@ def check_draft_syntax(
         )
         raw_output = result.stdout + result.stderr
 
-    diagnostics = classify_dafny_diagnostics(raw_output, allow_stub_errors=True)
-    errors = diagnostics.unexpected_errors + diagnostics.framing_errors
-    if errors:
-        return SyntaxCheckResult(
-            passed=False,
-            unexpected_errors=errors,
-            raw_output=raw_output,
-            trigger_warnings=diagnostics.trigger_warnings,
-        )
+        diagnostics = classify_dafny_diagnostics(raw_output, allow_stub_errors=True)
+        errors = diagnostics.unexpected_errors + diagnostics.framing_errors
+        if errors:
+            return SyntaxCheckResult(
+                passed=False,
+                unexpected_errors=errors,
+                raw_output=raw_output,
+                trigger_warnings=diagnostics.trigger_warnings,
+            )
+
+        audit = run_dafny_audit(dfy_path, dafny_bin=binary)
+        if not audit.passed:
+            return SyntaxCheckResult(
+                passed=False,
+                unexpected_errors=audit.format_errors(),
+                raw_output=raw_output,
+                trigger_warnings=diagnostics.trigger_warnings,
+            )
 
     non_vacuity: NonVacuityResult | None = None
     if check_vacuity:
