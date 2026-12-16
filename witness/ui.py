@@ -34,7 +34,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from witness.build import SUPPORTED_TARGETS, BuildResult, build_verified
+from witness.build import SUPPORTED_TARGETS, BuildResult, build_verified, format_js_import_path
 from witness.confirm import ConfirmationResult, Decision, _log_decision, render_finding
 from witness.converge import DEFAULT_MAX_ROUNDS, ConvergenceResult, converge_spec
 from witness.critique import Finding
@@ -98,7 +98,7 @@ def _format_import_snippet(res: BuildResult, repo_root: Path) -> str:
     art = _rel_display(res.artifact_dir, repo_root) or str(res.artifact_dir)
     if res.target in ("js", "ts"):
         camel = _to_camel_case(res.method_name)
-        return f'import {{ {camel} }} from "./{rel}";'
+        return f'import {{ {camel} }} from "{format_js_import_path(res.wrapper_path, repo_root)}";'
     if res.target == "rs":
         snake = _to_snake_case(res.method_name)
         return f'witness_{snake} = {{ path = "{art}" }}\n// Rust: witness_{snake}::{snake}(...)'
@@ -244,7 +244,9 @@ class InterviewSession:
                 "current_round": self.current_round,
                 "max_rounds": self.max_rounds,
                 "method_name": (self.contract_summary or {}).get("method_name"),
+                "stage_message": self.stage_message,
                 "created_at": self.created_at,
+                "updated_at": self.updated_at,
             }
 
 

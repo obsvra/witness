@@ -2,16 +2,16 @@
 
 # Witness
 
-**Plain English in → mathematically verified, importable production code + boundary tests + incremental CI gate out.**
+**Plain English in → verified test oracle (or importable production code) + boundary tests + incremental CI gate out.**
 
 Witness is an open-source (**Apache-2.0**) autoformalization and adversarial specification-confirmation harness developed by **Kevin Krom / [Obsvra](https://obsvra.com)**.
 
-Instead of asking developers to read or write formal Dafny specifications, Witness treats LLMs as untrusted, swappable proposal generators behind deterministic theorem-prover gates (**Dafny 4.11 + Z3 4.12**):
+Instead of asking developers to read or write formal Dafny specifications, Witness treats LLMs as untrusted, swappable proposal generators behind deterministic theorem-prover gates (**Dafny 4.11 + Z3 4.12** — see [`docs/WHAT_VERIFIED_MEANS.md`](docs/WHAT_VERIFIED_MEANS.md) for formal guarantees and the Trusted Computing Base):
 
-1. Drafts a formal contract and enforces deterministic **anti-cheat** (`assume`/`{:axiom}`/`requires false` banned) and **constructive non-vacuity** checks.
+1. Drafts a formal contract and enforces deterministic **anti-cheat** (`assume`/`{:axiom}`/`requires false` banned, fail-closed `dafny audit`) and **constructive non-vacuity** checks.
 2. Runs **concrete + Z3 symbolic adversarial critique** to surface concrete, mechanically verified `(input, output)` edge cases.
-3. Walks you through a **2-minute plain-English interview** (in the terminal or the local web UI `witness ui`), automatically redrafting and regression-checking against your feedback until your intent converges.
-4. Locks the confirmed contract (`specs/<Name>.locked.json`), synthesizes an implementation mechanically bound to that locked contract (`src/<name>.dfy`, rejecting `SPEC_DRIFT` if they diverge), and compiles **working, production-ready libraries** for **Python, TypeScript/JS, Rust (+ C-ABI `.h`), C# (.NET), Go, and Java 17+**.
+3. Walks you through a **2-minute plain-English interview** (in the terminal or the local web UI `witness ui`), automatically redrafting and regression-checking against your feedback until your intent converges. *(The interview questions often expose ambiguity in the original requirement; many users find it worth updating their written requirement afterwards.)*
+4. Locks the confirmed contract (`specs/<Name>.locked.json`), synthesizes an implementation mechanically bound to that locked contract (**Bind** stage, rejecting `SPEC_DRIFT` on divergence), and compiles **clean, deterministic host modules** for **Python, TypeScript/JS, Rust (+ C-ABI `.h`), C# (.NET), Go, and Java 17+** — ideal as a **verified test oracle** to check your existing production code in CI (with zero rewrite) or to ship directly as production code.
 
 <p align="center">
   <img src="docs/assets/witness-hero.gif" alt="Witness 42-second walkthrough: plain English banking overdraft rule -> Z3 edge-case interview -> 1-attempt Dafny proof -> 6 compiled languages -> 0.00s cached CI" width="100%">
@@ -69,7 +69,10 @@ WITNESS_STAGE6_MODEL=ollama/qwen3-coder:32b
 
 *(Provider routing is inferred automatically from the model slug: `gemini-*`, `claude-*`, `gpt-*`/`o1*`/`o3*`/`o4*`, `bedrock/*` or `us.anthropic.*`/`amazon.nova-*`/`meta.*`, `ollama/*` or `local/*`, or `org/model` for OpenRouter.)*
 
-### 3. Launch the Local Verification Studio (`witness ui`)
+### 3. Launch the Studio or Use Witness as a Verified Test Oracle
+Most teams do not want to replace existing production code with generated code just to get formal guarantees — and you don't have to. Confirm a spec once, prove the implementation, and run the compiled module as a **verified test oracle** against your existing Python/TypeScript/native implementation in CI (pairing cleanly with deterministic synthetic data generators such as SpiceGrinder; zero production rewrite required).
+
+Launch the local studio:
 ```bash
 witness ui
 ```
@@ -82,6 +85,18 @@ witness draft \
   --export-tests \
   --build-target py
 ```
+
+Then assert your existing implementation agrees with the verified oracle across boundary and synthetic inputs:
+```python
+from app.billing import split_payment as prod_split_payment
+from dist.verified.split_payment import split_payment as verified_oracle
+
+def test_matches_verified_oracle():
+    for total_cents, recipients in [(100, 3), (2, 5), (0, 4)]:
+        assert prod_split_payment(total_cents, recipients) == verified_oracle(total_cents, recipients)
+```
+
+*(Prefer importing the compiled verified implementation directly in production instead? Use it just like any standard Python or TypeScript package — see the targets below.)*
 
 ---
 
@@ -136,15 +151,17 @@ PostTransactionResult r = witness_post_transaction(1000, -2001); // r.item_0 == 
 
 ## Incremental CI Gate
 
-A ready-to-use GitHub Actions workflow lives at [`.github/workflows/witness-verify.yml`](.github/workflows/witness-verify.yml). Once specs are locked, CI runs **100% locally with zero LLM calls** using the 4-part cache `(spec_hash, impl_hash, dep_hash, toolchain_hash)` and standard exit codes:
+A ready-to-use GitHub Actions workflow lives at [`.github/workflows/witness-verify.yml`](.github/workflows/witness-verify.yml). Once specs are locked, CI runs **100% locally with zero LLM calls** using the 4-part cache `(spec_hash, impl_hash, dep_hash, toolchain_hash)` and fail-closed exit codes:
 
-- `0` — `VERIFIED` (pass)
+- `0` — `VERIFIED` (bound to locked spec, anti-cheat & `dafny audit` clean, proven by Dafny/Z3)
 - `1` — `REFUTED` (concrete counterexample found — blocks merge)
 - `2` — `UNKNOWN` (prover gap — blocks merge conservatively)
+- `3` — `ERROR` (verification harness or toolchain error — blocks merge)
+- `4` — `SPEC_DRIFT` (`.dfy` contract diverged from `specs/<Name>.locked.json` — blocks merge)
 
-### Confirmation Logging (Opt-In)
+### Confirmation Logging (Opt-In, Zero Telemetry)
 
-Interview decisions are **not** logged by default (`WITNESS_LOG_CONFIRMATIONS=false`). To record accepted/rejected edge-case decisions locally for your own evals or auditing, opt in with `WITNESS_LOG_CONFIRMATIONS=true` (writes to `.witness-logs/confirmations.jsonl`).
+Witness executes **100% locally with zero central telemetry**. Interview decisions are **not** logged or transmitted by default (`WITNESS_LOG_CONFIRMATIONS=false`). To record accepted/rejected edge-case decisions (method name, finding, verdict, and optional note) locally for your own evals or auditing, opt in with `WITNESS_LOG_CONFIRMATIONS=true` (appends to `.witness-logs/confirmations.jsonl` with a one-line notice printed to stderr). Any sharing of evaluation cases or results is strictly user-initiated.
 
 ---
 
@@ -175,7 +192,8 @@ Measured baseline on the 12-case corpus:
 
 ## Documentation & Policies
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Pipeline stages, soundness gates, incremental caching, and backend architecture.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Pipeline stages, soundness gates, Bind stage, incremental caching, and backend architecture.
+- [`docs/WHAT_VERIFIED_MEANS.md`](docs/WHAT_VERIFIED_MEANS.md) — Guarantee scope, Trusted Computing Base (TCB), and fail-closed CI exit codes.
 - [`docs/BUNDLE_FORMAT.md`](docs/BUNDLE_FORMAT.md) — Open standard specification for Verified Bundles (JVM & .NET) and build provenance attestations (Sigstore v0.3 + in-toto v1 + JSON Schemas in [`schemas/`](schemas/)).
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Current contribution policy (PRs open for `evals/` gated on review; core `witness/` PRs paused while backend interfaces stabilize toward v1.0).
 - [`SECURITY.md`](SECURITY.md) — Threat model and vulnerability disclosure policy.

@@ -45,6 +45,19 @@ from witness.sanity_gate import check_anti_cheat, run_dafny_audit
 SUPPORTED_TARGETS = ("py", "js", "ts", "go", "cs", "rs", "java")
 DEFAULT_TOOLCHAIN_LOCK = Path(__file__).resolve().parent.parent / "witness-toolchain.lock"
 
+
+def format_js_import_path(wrapper_path: Path, base_dir: Path | None = None) -> str:
+    """Return a clean ESM import specifier for `wrapper_path` (never './/abs/path')."""
+    root = (base_dir or Path.cwd()).resolve()
+    try:
+        rel = wrapper_path.resolve().relative_to(root).as_posix()
+        return f"./{rel}"
+    except ValueError:
+        p = wrapper_path.as_posix()
+        if wrapper_path.is_absolute() or p.startswith(("./", "../")):
+            return p
+        return f"./{p}"
+
 _METHOD_HEAD_RE = re.compile(
     r"\bmethod\s+(?:\{[^}]*\}\s*)*(?P<name>[A-Za-z_][A-Za-z0-9_']*)\s*\(",
     re.MULTILINE,

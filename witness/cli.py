@@ -34,7 +34,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from witness.build import SUPPORTED_TARGETS, build_verified
+from witness.build import SUPPORTED_TARGETS, build_verified, format_js_import_path
 from witness.bundle import (
     SUPPORTED_BUNDLE_RUNTIMES,
     SUPPORTED_KEY_ALGORITHMS,
@@ -194,7 +194,7 @@ def build_command(
             print(f"  {label}: {res.types_path}")
         if target in ("js", "ts"):
             camel = res.method_name[:1].lower() + res.method_name[1:]
-            print(f'  Import as: import {{ {camel} }} from "./{res.wrapper_path.as_posix()}";')
+            print(f'  Import as: import {{ {camel} }} from "{format_js_import_path(res.wrapper_path)}";')
         elif target == "py":
             print(f"  Import as: from {res.out_dir.name}.{res.wrapper_path.stem} import {res.wrapper_path.stem}")
         elif target == "rs":

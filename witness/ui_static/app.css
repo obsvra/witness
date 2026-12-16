@@ -622,6 +622,17 @@ input[type="text"]:focus {
   background: var(--verified);
 }
 
+.step.failed {
+  border-color: var(--refuted);
+  color: var(--refuted);
+  background: var(--refuted-surface);
+  font-weight: 700;
+}
+
+.step.failed .dot {
+  background: var(--refuted);
+}
+
 /* Contract Drawer */
 .contract-drawer {
   margin-top: 14px;

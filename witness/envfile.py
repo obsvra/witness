@@ -11,7 +11,16 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def load_env(path: Path | None = None) -> None:
-    candidates = [path] if path is not None else [Path.cwd() / ".env", _REPO_ROOT / ".env"]
+    candidates = (
+        [path]
+        if path is not None
+        else [
+            Path.cwd() / ".env",
+            _REPO_ROOT / ".env",
+            Path.cwd() / ".witness.env.defaults",
+            _REPO_ROOT / ".witness.env.defaults",
+        ]
+    )
     seen: set[Path] = set()
     for env_path in candidates:
         resolved = env_path.resolve()

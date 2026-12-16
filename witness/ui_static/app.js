@@ -25,7 +25,11 @@ function _consumeOwnerTokenFromUrl() {
 
 const state = {
   activeSessionId: null,
+  activeSessionStatus: null,
+  activeSessionUpdatedAt: null,
+  lastPolledStatus: null,
   pollTimer: null,
+  pollToken: 0,
   pendingKey: null,
   decisions: {}, // index -> { accepted: bool|null, note: string }
   ambiguityAnswers: {},
@@ -33,6 +37,21 @@ const state = {
   inspectorContent: "",
   ownerToken: _consumeOwnerTokenFromUrl(),
 };
+
+const STATUS_META = {
+  running: ["RUNNING", "info"],
+  awaiting_ambiguities: ["CLARIFY", "warn"],
+  awaiting_confirmation: ["YOUR REVIEW", "warn"],
+  proving: ["PROVING", "info"],
+  completed: ["VERIFIED", "verified"],
+  failed: ["FAILED", "danger"],
+  cancelled: ["CANCELLED", "neutral"],
+};
+
+function formatStatusPill(status) {
+  const [label, cls] = STATUS_META[status] || [status || "UNKNOWN", "neutral"];
+  return `<span class="status-pill ${esc(cls)}">${esc(label)}</span>`;
+}
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -155,6 +174,8 @@ async function startInterview() {
       body: JSON.stringify(payload),
     });
     state.activeSessionId = session.id;
+    state.activeSessionStatus = null;
+    state.activeSessionUpdatedAt = null;
     state.pendingKey = null;
     state.decisions = {};
     state.ambiguityAnswers = {};
@@ -169,30 +190,50 @@ async function startInterview() {
 
 function startPolling(sessionId) {
   stopPolling();
+  state.lastPolledStatus = null;
+  const token = ++state.pollToken;
+
+  const scheduleNext = () => {
+    if (token !== state.pollToken || state.activeSessionId !== sessionId) return;
+    state.pollTimer = setTimeout(poll, 700);
+  };
+
   const poll = async () => {
-    if (state.activeSessionId !== sessionId) return;
+    state.pollTimer = null;
+    if (token !== state.pollToken || state.activeSessionId !== sessionId) return;
     try {
       const session = await api(`/api/sessions/${sessionId}`);
+      if (token !== state.pollToken || state.activeSessionId !== sessionId) return;
+      const statusChanged = state.lastPolledStatus !== session.status;
+      state.lastPolledStatus = session.status;
       renderSession(session);
-      if (["completed", "failed", "cancelled"].includes(session.status)) {
+      const parked = ["completed", "failed", "cancelled", "awaiting_ambiguities", "awaiting_confirmation"].includes(
+        session.status
+      );
+      if (statusChanged || parked) {
+        loadSessionsList();
+      }
+      if (parked) {
         stopPolling();
         $("#start-interview-btn").disabled = false;
-        loadSessionsList();
         if (session.status === "completed") {
           loadRepoDashboard();
         }
+        return;
       }
+      scheduleNext();
     } catch {
       stopPolling();
       $("#start-interview-btn").disabled = false;
     }
   };
-  state.pollTimer = setInterval(poll, 700);
+  poll();
 }
 
 function stopPolling() {
+  state.pollToken += 1;
   if (state.pollTimer) {
-    clearInterval(state.pollTimer);
+    clearTimeout(state.pollTimer);
     state.pollTimer = null;
   }
 }
@@ -204,36 +245,47 @@ function updateStepper(session) {
   let activeIdx = 0;
   if (status === "completed") activeIdx = 4;
   else if (status === "proving") activeIdx = 3;
-  else if (status === "awaiting_confirmation") activeIdx = 2;
+  else if (status === "awaiting_confirmation" || status === "awaiting_ambiguities") activeIdx = 2;
   else if (hasContract) activeIdx = 1;
   else activeIdx = 0;
 
   steps.forEach((el, idx) => {
-    el.classList.remove("active", "done");
+    el.classList.remove("active", "done", "failed");
     if (idx < activeIdx) el.classList.add("done");
-    else if (idx === activeIdx && !["failed", "cancelled"].includes(status)) {
-      el.classList.add("active");
+    else if (idx === activeIdx) {
+      if (status === "failed") el.classList.add("failed");
+      else if (status !== "cancelled") el.classList.add("active");
     }
   });
 }
 
+function syncSessionChipInDom(sessionId, status) {
+  if (!sessionId || !status) return;
+  const rowPill = document.querySelector(`.session-row[data-sid="${CSS.escape(String(sessionId))}"] .status-pill`);
+  if (rowPill) rowPill.outerHTML = formatStatusPill(status);
+}
+
 function renderSession(session) {
+  if (
+    state.activeSessionId === session.id &&
+    typeof session.updated_at === "number" &&
+    typeof state.activeSessionUpdatedAt === "number" &&
+    session.updated_at < state.activeSessionUpdatedAt
+  ) {
+    return;
+  }
+  syncSessionChipInDom(session.id, session.status);
+  if (state.activeSessionId === session.id || !state.activeSessionId) {
+    state.activeSessionStatus = session.status;
+    state.activeSessionUpdatedAt = session.updated_at ?? null;
+  }
   $("#session-stage-card").classList.remove("hidden");
   const terminal = ["completed", "failed", "cancelled"].includes(session.status);
   $("#cancel-session-btn").classList.toggle("hidden", terminal);
   $("#start-interview-btn").disabled = !terminal;
 
   const badge = $("#session-status-badge");
-  const statusMap = {
-    running: ["RUNNING", "info"],
-    awaiting_ambiguities: ["CLARIFY", "warn"],
-    awaiting_confirmation: ["YOUR REVIEW", "warn"],
-    proving: ["PROVING", "info"],
-    completed: ["VERIFIED", "verified"],
-    failed: ["FAILED", "danger"],
-    cancelled: ["CANCELLED", "neutral"],
-  };
-  const [label, cls] = statusMap[session.status] || [session.status, "neutral"];
+  const [label, cls] = STATUS_META[session.status] || [session.status, "neutral"];
   badge.textContent = label;
   badge.className = `status-pill ${cls}`;
 
@@ -554,10 +606,10 @@ async function loadSessionsList() {
     list.innerHTML = data.sessions
       .map(
         (s) => `
-        <button type="button" class="session-row" data-sid="${esc(s.id)}">
+        <button type="button" class="session-row ${s.id === state.activeSessionId ? "active" : ""}" data-sid="${esc(s.id)}">
           <div class="session-row-title">
             <span>${esc(s.method_name || s.id)}</span>
-            <span class="badge">${esc(s.status)}</span>
+            ${formatStatusPill(s.status)}
           </div>
           <div class="muted small">${esc(s.requirement.slice(0, 72))}${s.requirement.length > 72 ? "…" : ""}</div>
         </button>`
@@ -567,12 +619,17 @@ async function loadSessionsList() {
       btn.addEventListener("click", async () => {
         const sid = btn.dataset.sid;
         state.activeSessionId = sid;
+        state.activeSessionStatus = null;
+        state.activeSessionUpdatedAt = null;
         state.pendingKey = null;
         const snap = await api(`/api/sessions/${sid}`);
         renderSession(snap);
         if (!["completed", "failed", "cancelled"].includes(snap.status)) {
           startPolling(sid);
+        } else {
+          stopPolling();
         }
+        loadSessionsList();
       });
     });
   } catch {

@@ -19,12 +19,13 @@ flowchart TD
   G2["Mechanical Verification Gate\nConfirmAttack() / CheckCandidate() proves every edge case is genuinely possible"]
   S3["Stage 3: Human Confirmation\nPlain-English Accept/Reject cards in CLI or witness ui (with optional notes)"]
   S4["Stage 4: Spec Lock\nImmutable SHA-256 specs/<Name>.locked.json + decision audit trail"]
+  Bind["Bind Stage\nMechanical contract match (SPEC_DRIFT exit 4)"]
   S6["Stage 6: Proof Construction\nLLM-guided implementation + loop invariants verified by Dafny/Z3"]
-  S57["Stages 5 & 7: Incremental CI & Multi-Language Export\n4-part depgraph cache · REFUTED/UNKNOWN disambiguation · 6 compiled targets"]
+  S57["Stages 5 & 7: Incremental CI & Multi-Language Export\n4-part depgraph cache · REFUTED/UNKNOWN disambiguation · 7 compiled targets"]
 
   S0 --> S1 --> G1 --> S2 --> G2 --> S3
   S3 -- "Any rejected\n(bounded redraft + regression gate)" --> S1
-  S3 -- "All accepted" --> S4 --> S6 --> S57
+  S3 -- "All accepted" --> S4 --> Bind --> S6 --> S57
 ```
 
 ### Stage Details
@@ -41,12 +42,13 @@ flowchart TD
   - Surfaces only mechanically verified edge cases in plain English (`Calling PostTransaction(balance=10, amount=-35) returns (true, -35)`).
   - Rejections capture optional natural-language notes and trigger an automatic redraft; a deterministic **regression gate** checks that revised specs preserve previously accepted examples while excluding rejected ones (adapting cleanly when a user explicitly changes units/representations such as dollars → cents).
 - **Stage 4 — Spec Lock (`witness/lock.py`):** Writes an immutable, content-hashed `specs/<Name>.locked.json` recording the canonical contract and all confirmation decisions.
-- **Stage 6 — Proof Construction (`witness/implement.py`):** Iteratively synthesizes an implementation body and helper lemmas until Dafny/Z3 proves every obligation with zero cheating constructs.
+- **Bind Stage (`witness/contract_bind.py`):** Mechanically verifies that `.dfy` implementations match the exact locked datatypes, parameters, returns, `requires`, and `ensures` in `specs/<Name>.locked.json` (re-checked on `verify`, `build`, and `bundle`, failing closed with `SPEC_DRIFT` exit `4`). See [`docs/WHAT_VERIFIED_MEANS.md`](WHAT_VERIFIED_MEANS.md) for full guarantees and the Trusted Computing Base.
+- **Stage 6 — Proof Construction (`witness/implement.py`):** Iteratively synthesizes an implementation body and helper lemmas until Dafny/Z3 proves every obligation with zero cheating constructs (`assume`/`{:axiom}`/`requires false` banned, plus fail-closed `dafny audit`).
 - **Stages 5 & 7 — Incremental CI, Disambiguation & Multi-Language Build (`witness/repo_verify.py`, `witness/depgraph.py`, `witness/cache.py`, `witness/fuzz.py`, `witness/build.py`, `witness/build_native.py`, `witness/testgen.py`):**
-  - **4-part content-addressed cache** `(spec_hash, impl_hash, dep_hash, toolchain_hash)` with topological ordering and transitive `include` / `depends_on` invalidation (`witness verify --all`).
-  - **Honest verdict disambiguation:** failed proofs are tested against a fuzz/contract checker to separate **`REFUTED`** (real bug with concrete counterexample, exit `1`) from **`UNKNOWN`** (prover/invariant gap, exit `2`), never conflating the two.
-  - **Verified host-language compilation (`witness build`):** refuses cheating or unproven code (never passes `--no-verify`) and emits idiomatic libraries for **Python, TypeScript/JS, Rust (+ C-ABI `.h`), C# (.NET), Go, and Java 17+** with algebraic `datatype` and tuple marshalling.
-  - **Signed JVM Bundles (`witness bundle`, [`docs/BUNDLE_FORMAT.md`](BUNDLE_FORMAT.md)):** packages unmodified Dafny-compiled JVM bytecode (`code.jar`), a machine-readable contract manifest (`witness-manifest.json`) with explicit `exports`, per-function `verdict` / `locked_spec_hash`, `pre*`/`post*` boolean checkers, and bytecode purity attestations (`no_io`, `no_clock`, `no_threads`, `no_random`), a **Sigstore Bundle v0.3** (`bundle.sigstore.json`, DSSE + in-toto Statement v1, verifiable via `cosign` or pure JDK 17+), and optional `triage.json` handoff metadata.
+  - **4-part content-addressed cache** `(spec_hash, impl_hash, dep_hash, toolchain_hash)` with topological ordering, transitive local `include "..."` / `depends_on` invalidation (`witness verify --all`), `dafny_binary_fingerprint`, and Tier-1 proof artifact recheck across toolchain bumps.
+  - **Honest verdict disambiguation:** failed proofs are tested against a subprocess-isolated contract checker (`fuzz.py`) to separate **`REFUTED`** (real bug with concrete counterexample, exit `1`) from **`UNKNOWN`** (prover/invariant gap, exit `2`) and fail-closed **`ERROR`** (`exit 3`), never conflating them.
+  - **Verified host-language compilation (`witness build`):** refuses cheating, spec-drifted, or unproven code (never passes `--no-verify`) and emits idiomatic libraries across all **7 targets** (**Python, TypeScript, JavaScript, Rust + C-ABI `.h`, C#/.NET, Go, Java 17+**) with algebraic `datatype` and tuple marshalling.
+  - **Signed JVM & .NET Bundles (`witness bundle`, [`docs/BUNDLE_FORMAT.md`](BUNDLE_FORMAT.md)):** packages unmodified Dafny-compiled bytecode (`code.jar` / `code.dll`), a machine-readable contract manifest (`witness-manifest.json`) with explicit `exports`, per-function `verdict` / `locked_spec_hash`, `pre*`/`post*` boolean checkers, and bytecode purity attestations (`no_io`, `no_clock`, `no_threads`, `no_random`), a **Sigstore Bundle v0.3** (`bundle.sigstore.json`, DSSE + in-toto Statement v1, verifiable via `cosign` or pure JDK 17+), and optional `triage.json` handoff metadata.
 
 ---
 
@@ -99,7 +101,7 @@ Strict schema decoding guarantees JSON formatting, not semantic soundness. Placi
 
 ## 3. Swappable Verification Backends
 
-The core pipeline is designed to stay decoupled from any single theorem prover:
-- **Dafny 4.11.0 + Z3 4.12.1 (Primary):** Full end-to-end support across all stages, `witness ui`, incremental CI caching, `dafny generate-tests`, and 6 host-language targets.
-- **WhyML / Why3 (Parallel Track):** Implemented across `witness/verifier_whyml.py`, `witness/cache_whyml.py`, `witness/fuzz_whyml.py`, and `backend="whyml"` hooks in drafting, syntax gating, critique, and proof construction.
-- **Planned v1.0 Direction:** Extracting a unified `witness/backends/` protocol and adding a **Verus** backend for zero-runtime-overhead native Rust verification.
+The core pipeline is intended to decouple upstream intent confirmation from any single theorem prover (`DraftSpec` currently uses Dafny syntax strings directly, with backend selection threaded via `backend: str` as an interim seam):
+- **Dafny 4.11.0 + Z3 4.12.1 (Primary):** Full end-to-end support across all stages, `Bind`, `witness ui`, incremental CI caching, `dafny generate-tests`, signed JVM/.NET bundles, and all 7 host-language targets.
+- **WhyML / Why3 (Parked — Intentional):** Parallel-track prototype across `witness/verifier_whyml.py`, `witness/cache_whyml.py`, `witness/fuzz_whyml.py`, and `backend="whyml"` hooks in drafting, syntax gating, and critique (lacks Stage 6, build/export, and CI coverage). Intentionally parked while the Dafny-first product experience and trust hardening stabilize; skipped in standard CI on purpose.
+- **Planned v1.0 Direction:** Extracting a unified `witness/backends/` Spec IR protocol and adding pluggable proof synthesis + backends (such as **Verus** and resumed **Why3**), maintaining all 7 build targets while staggering target implementations across newly swapped-in backends.

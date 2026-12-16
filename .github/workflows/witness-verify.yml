@@ -19,6 +19,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Check public repository hygiene
+        shell: bash
+        run: |
+          for forbidden in .witness-logs .witness.env.defaults docs/internal .env; do
+            if [ -e "$forbidden" ]; then
+              echo "ERROR: internal/secret path '$forbidden' must never be committed to obsvra/witness" >&2
+              exit 1
+            fi
+          done
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:

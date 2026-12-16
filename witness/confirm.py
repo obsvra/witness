@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -37,6 +38,7 @@ from witness.draft import DraftSpec
 
 DEFAULT_LOG_PATH = Path(__file__).resolve().parent.parent / ".witness-logs" / "confirmations.jsonl"
 _ACCEPT_TOKENS = ("y", "yes")
+_NOTICED_LOG_PATHS: set[Path] = set()
 
 
 def _logging_enabled() -> bool:
@@ -154,6 +156,13 @@ class ConfirmationResult:
 def _log_decision(spec: DraftSpec, decision: Decision, log_path: Path) -> None:
     if not _logging_enabled():
         return
+    resolved = log_path.resolve()
+    if resolved not in _NOTICED_LOG_PATHS:
+        _NOTICED_LOG_PATHS.add(resolved)
+        print(
+            f"[witness] Confirmation logging enabled (WITNESS_LOG_CONFIRMATIONS=true) -> {log_path}",
+            file=sys.stderr,
+        )
     log_path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
