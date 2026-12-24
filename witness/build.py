@@ -641,8 +641,10 @@ def _js_to_dafny_expr(var_expr: str, dafny_type: str, dt_map: dict[str, Datatype
     if tup is not None:
         elems = ", ".join(_js_to_dafny_expr(f"{var_expr}[{i}]", el, dt_map) for i, el in enumerate(tup))
         return f"_dafny.Tuple.of({elems})"
-    if t in ("nat", "int"):
-        return f"new BigNumber({var_expr})"
+    if t == "nat":
+        return f"_witnessCheckedNat({var_expr})"
+    if t == "int":
+        return f"_witnessCheckedInt({var_expr})"
     if t == "string":
         return f"_dafny.Seq.UnicodeFromString({var_expr})"
     if t.startswith("seq<") and t.endswith(">"):
@@ -662,7 +664,7 @@ def _js_from_dafny_expr(var_expr: str, dafny_type: str | None, dt_map: dict[str,
         elems = ", ".join(_js_from_dafny_expr(f"{var_expr}[{i}]", el, dt_map) for i, el in enumerate(tup))
         return f"[{elems}]"
     if t in ("nat", "int"):
-        return f"({var_expr}).toNumber()"
+        return f"_witnessCheckedSafeNumber({var_expr})"
     if t == "string":
         return f"({var_expr}).toVerbatimString(false)"
     if t.startswith("seq<") and t.endswith(">"):
@@ -783,6 +785,38 @@ def _render_js_wrapper(
     call_args = ", ".join(_js_to_dafny_expr(name, dtype, dt_map) for name, dtype in sig.params)
     ret_conv = _js_from_dafny_expr("raw", sig.return_type, dt_map)
     dt_helpers = _render_js_datatypes(sig.datatypes)
+    body = (
+        f"  const raw = _module.__default.{sig.method_name}({call_args});\n"
+        f"  return {ret_conv};"
+    )
+    js_boundary_block = ""
+    if "_witnessChecked" in (dt_helpers + "\n" + body):
+        js_boundary_block = (
+            "const _WITNESS_MIN_SAFE = new BigNumber(Number.MIN_SAFE_INTEGER);\n"
+            "const _WITNESS_MAX_SAFE = new BigNumber(Number.MAX_SAFE_INTEGER);\n\n"
+            "function _witnessCheckedSafeNumber(v) {\n"
+            "  if (v.lt(_WITNESS_MIN_SAFE) || v.gt(_WITNESS_MAX_SAFE)) {\n"
+            "    throw new RangeError(`witness: Dafny integer ${v.toFixed()} overflows JS safe integer boundary`);\n"
+            "  }\n"
+            "  return v.toNumber();\n"
+            "}\n\n"
+            "function _witnessCheckedInt(v) {\n"
+            '  if (typeof v === "bigint") {\n'
+            "    return new BigNumber(v.toString());\n"
+            "  }\n"
+            '  if (typeof v !== "number" || !Number.isSafeInteger(v)) {\n'
+            "    throw new RangeError(`witness: value ${v} is not a safe integer for Dafny int boundary`);\n"
+            "  }\n"
+            "  return new BigNumber(v);\n"
+            "}\n\n"
+            "function _witnessCheckedNat(v) {\n"
+            "  const bn = _witnessCheckedInt(v);\n"
+            "  if (bn.isNegative()) {\n"
+            "    throw new RangeError(`witness: negative value ${bn.toFixed()} violates Dafny nat boundary`);\n"
+            "  }\n"
+            "  return bn;\n"
+            "}\n\n"
+        )
 
     return f"""// Formally verified against its Dafny contract (`{sig.js_name}`) exported by Witness.
 // Source:    {source_name} (sha256:{source_sha256[:16]})
@@ -793,9 +827,8 @@ import {{ createRequire }} from "node:module";
 const require = createRequire(import.meta.url);
 const {{ _dafny, _module, BigNumber }} = require({artifact_rel_file!r});
 
-{dt_helpers}export function {sig.js_name}({js_params}) {{
-  const raw = _module.__default.{sig.method_name}({call_args});
-  return {ret_conv};
+{js_boundary_block}{dt_helpers}export function {sig.js_name}({js_params}) {{
+{body}
 }}
 """
 
@@ -905,6 +938,7 @@ def build_verified(
             out_dir=resolved_out,
             error="Refusing to build file with dafny audit findings:\n" + "\n".join(audit.format_errors()),
         )
+
     source_sha = hashlib.sha256(source.encode()).hexdigest()
     toolchain = _toolchain_label(lock_path)
 

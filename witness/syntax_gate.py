@@ -82,7 +82,8 @@ def _check_draft_syntax_whyml(spec: DraftSpec, why3_bin: str) -> SyntaxCheckResu
 
     if result.returncode == 0:
         return SyntaxCheckResult(passed=True, raw_output=raw_output)
-    return SyntaxCheckResult(passed=False, unexpected_errors=[raw_output.strip()], raw_output=raw_output)
+    clean_err = raw_output.strip().replace(str(mlw_path), "draft.mlw")
+    return SyntaxCheckResult(passed=False, unexpected_errors=[clean_err], raw_output=raw_output)
 
 
 def check_draft_syntax(
@@ -133,7 +134,10 @@ def check_draft_syntax(
         raw_output = result.combined
 
         diagnostics = classify_dafny_diagnostics(raw_output, allow_stub_errors=True)
-        errors = diagnostics.unexpected_errors + diagnostics.framing_errors
+        errors = [
+            err.replace(str(dfy_path), "draft.dfy")
+            for err in (diagnostics.unexpected_errors + diagnostics.framing_errors)
+        ]
         if result.timed_out and not errors:
             errors = [raw_output.strip()]
         if errors:
@@ -150,6 +154,7 @@ def check_draft_syntax(
                 passed=False,
                 unexpected_errors=audit.format_errors(),
                 raw_output=raw_output,
+                anti_cheat_violations=audit.violations,
                 trigger_warnings=diagnostics.trigger_warnings,
             )
 

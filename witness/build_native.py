@@ -149,7 +149,9 @@ def _go_to_dafny_expr(var_expr: str, dafny_type: str, dt_map: dict[str, "Datatyp
     if tup is not None:
         args = ", ".join(_go_to_dafny_expr(f"{var_expr}_{i}", el, dt_map) for i, el in enumerate(tup))
         return f"_dafny.TupleOf({args})"
-    if t in ("nat", "int"):
+    if t == "nat":
+        return f"witnessCheckedNat({var_expr})"
+    if t == "int":
         return f"_dafny.IntOfInt64({var_expr})"
     if t == "bool":
         return var_expr
@@ -167,7 +169,7 @@ def _go_from_dafny_expr(var_expr: str, dafny_type: str, dt_map: dict[str, "Datat
     t = dafny_type.strip()
     dt_names = set(dt_map)
     if t in ("nat", "int"):
-        return f"({var_expr}).Int64()"
+        return f"witnessCheckedInt64({var_expr})"
     if t == "bool":
         return var_expr
     if t == "string":
@@ -293,13 +295,6 @@ def _render_go_wrapper(
     ret_sig = f" {go_ret}" if go_ret else ""
     call_args = ", ".join(_go_to_dafny_expr(name, dtype, dt_map) for name, dtype in sig.params)
 
-    needs_fmt = any(dt.is_enum or not dt.is_single_record for dt in sig.datatypes)
-    imports = []
-    if needs_fmt:
-        imports.append('\t"fmt"')
-    imports.append(f'\t_dafny "{module_path}/internal/dafny"')
-    imports.append(f'\tcompiled "{module_path}/internal/compiled"')
-
     dt_block = _render_go_datatypes(sig.datatypes)
 
     tup = _parse_tuple_types(sig.return_type) if sig.return_type else None
@@ -327,6 +322,44 @@ def _render_go_wrapper(
     else:
         body = f"\tcompiled.Companion_Default___.{sig.method_name}({call_args})"
 
+    combined_code = dt_block + "\n" + body
+    uses_checked_i64 = "witnessCheckedInt64(" in combined_code
+    uses_checked_nat = "witnessCheckedNat(" in combined_code
+
+    needs_fmt = any(dt.is_enum or not dt.is_single_record for dt in sig.datatypes)
+    imports = []
+    if needs_fmt or uses_checked_i64 or uses_checked_nat:
+        imports.append('\t"fmt"')
+    if uses_checked_i64:
+        imports.append('\t"math"')
+    imports.append(f'\t_dafny "{module_path}/internal/dafny"')
+    imports.append(f'\tcompiled "{module_path}/internal/compiled"')
+
+    helper_parts: list[str] = []
+    if uses_checked_i64:
+        helper_parts.append(
+            "var (\n"
+            "\twitnessMinInt64 = _dafny.IntOfInt64(math.MinInt64)\n"
+            "\twitnessMaxInt64 = _dafny.IntOfInt64(math.MaxInt64)\n"
+            ")\n\n"
+            "func witnessCheckedInt64(v _dafny.Int) int64 {\n"
+            "\tif v.Cmp(witnessMinInt64) < 0 || v.Cmp(witnessMaxInt64) > 0 {\n"
+            '\t\tpanic(fmt.Sprintf("witness: Dafny integer %s overflows int64 boundary", v.String()))\n'
+            "\t}\n"
+            "\treturn v.Int64()\n"
+            "}\n"
+        )
+    if uses_checked_nat:
+        helper_parts.append(
+            "func witnessCheckedNat(v int64) _dafny.Int {\n"
+            "\tif v < 0 {\n"
+            '\t\tpanic(fmt.Sprintf("witness: negative value %d violates Dafny nat boundary", v))\n'
+            "\t}\n"
+            "\treturn _dafny.IntOfInt64(v)\n"
+            "}\n"
+        )
+    helper_block = ("\n".join(helper_parts) + "\n") if helper_parts else ""
+
     return f"""// Formally verified against its Dafny contract (`{go_fn}`) exported by Witness.
 // Source:    {source_name} (sha256:{source_sha256[:16]})
 // Toolchain: {toolchain}
@@ -338,7 +371,7 @@ import (
 
 var _ _dafny.Dummy__
 
-{dt_block}// {go_fn} executes the formally verified Dafny `{sig.method_name}` implementation.
+{helper_block}{dt_block}// {go_fn} executes the formally verified Dafny `{sig.method_name}` implementation.
 func {go_fn}({go_params}){ret_sig} {{
 {body}
 }}
@@ -501,7 +534,9 @@ def _cs_to_dafny_expr(var_expr: str, dafny_type: str, dt_map: dict[str, "Datatyp
         targs = ", ".join(_cs_dafny_type(el, dt_names) for el in tup)
         args = ", ".join(_cs_to_dafny_expr(f"{var_expr}.Item{i + 1}", el, dt_map) for i, el in enumerate(tup))
         return f"_System.Tuple{len(tup)}<{targs}>.create({args})"
-    if t in ("nat", "int"):
+    if t == "nat":
+        return f"WitnessCheckedNat({var_expr})"
+    if t == "int":
         return f"new BigInteger({var_expr})"
     if t == "bool":
         return var_expr
@@ -525,7 +560,7 @@ def _cs_from_dafny_expr(var_expr: str, dafny_type: str | None, dt_map: dict[str,
         elems = ", ".join(_cs_from_dafny_expr(f"({var_expr}).dtor__{i}", el, dt_map) for i, el in enumerate(tup))
         return f"({elems})"
     if t in ("nat", "int"):
-        return f"(long)({var_expr})"
+        return f"WitnessCheckedInt64({var_expr})"
     if t == "bool":
         return var_expr
     if t == "string":
@@ -645,6 +680,28 @@ def _render_cs_wrapper(
     else:
         body = f"      _module.__default.{sig.method_name}({call_args});"
 
+    combined_cs = helper_block + "\n" + body
+    cs_boundary_helpers: list[str] = []
+    if "WitnessCheckedInt64(" in combined_cs:
+        cs_boundary_helpers.append(
+            "    private static long WitnessCheckedInt64(BigInteger value)\n"
+            "    {\n"
+            "      if (value < long.MinValue || value > long.MaxValue)\n"
+            '        throw new OverflowException($"witness: Dafny integer {value} overflows Int64 boundary");\n'
+            "      return (long)value;\n"
+            "    }"
+        )
+    if "WitnessCheckedNat(" in combined_cs:
+        cs_boundary_helpers.append(
+            "    private static BigInteger WitnessCheckedNat(long value)\n"
+            "    {\n"
+            "      if (value < 0)\n"
+            '        throw new ArgumentOutOfRangeException(nameof(value), value, "witness: negative value violates Dafny nat boundary");\n'
+            "      return new BigInteger(value);\n"
+            "    }"
+        )
+    cs_boundary_block = ("\n\n".join(cs_boundary_helpers) + "\n\n") if cs_boundary_helpers else ""
+
     return f"""// Formally verified against its Dafny contract (`{cs_method}`) exported by Witness.
 // Source:    {source_name} (sha256:{source_sha256[:16]})
 // Toolchain: {toolchain}
@@ -658,7 +715,7 @@ namespace Witness.Verified
 {{
 {type_block}  public static class {cs_method}Verified
   {{
-{helper_block}    public static {cs_ret} {cs_method}({cs_params})
+{cs_boundary_block}{helper_block}    public static {cs_ret} {cs_method}({cs_params})
     {{
 {body}
     }}
@@ -773,7 +830,10 @@ def _rs_to_dafny_expr(var_expr: str, dafny_type: str, dt_map: dict[str, "Datatyp
         elems = ", ".join(_rs_to_dafny_expr(f"{var_expr}.{i}", el, dt_map) for i, el in enumerate(tup))
         expr = f"({elems})"
         return f"&{expr}" if by_ref else expr
-    if t in ("nat", "int"):
+    if t == "nat":
+        expr = f"witness_checked_nat({var_expr})"
+        return f"&{expr}" if by_ref else expr
+    if t == "int":
         expr = f"dafny_runtime::DafnyInt::from({var_expr})"
         return f"&{expr}" if by_ref else expr
     if t == "bool":
@@ -805,7 +865,7 @@ def _rs_from_dafny_expr(var_expr: str, dafny_type: str | None, dt_map: dict[str,
         elems = ", ".join(_rs_from_dafny_expr(f"{var_expr}.{i}", el, dt_map) for i, el in enumerate(tup))
         return f"({elems})"
     if t in ("nat", "int"):
-        return f"i64::from(({var_expr}).clone())"
+        return f"witness_checked_i64(&({var_expr}))"
     if t == "bool":
         return var_expr
     if t == "string":
@@ -959,11 +1019,18 @@ def _render_rs_c_ffi(sig: "ExportedSignature") -> tuple[str, str | None]:
             f"\n#[repr(C)]\n#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n"
             f"pub struct {struct_name} {{\n{rs_fields}\n}}\n\n"
             f"#[no_mangle]\npub extern \"C\" fn {c_fn}({rs_params}) -> {struct_name} {{\n"
-            f"    let res = {sig.python_name}({call_args});\n"
-            f"    {struct_name} {{ {init_fields} }}\n}}\n"
+            f"    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n"
+            f"        let res = {sig.python_name}({call_args});\n"
+            f"        {struct_name} {{ {init_fields} }}\n"
+            f"    }})) {{\n"
+            f"        Ok(val) => val,\n"
+            f"        Err(_) => std::process::abort(),\n"
+            f"    }}\n}}\n"
         )
         c_header = (
-            f"/* C-ABI header for formally verified `{sig.method_name}` (Witness). */\n"
+            f"/* C-ABI header for formally verified `{sig.method_name}` (Witness).\n"
+            f" * Boundary safety: Dafny int/nat values are narrowed to signed 64-bit int64_t;\n"
+            f" * out-of-range outputs or negative inputs to nat parameters trap via abort() rather than wrapping. */\n"
             f"#ifndef WITNESS_{sig.python_name.upper()}_H\n"
             f"#define WITNESS_{sig.python_name.upper()}_H\n\n"
             f"#include <stdbool.h>\n#include <stdint.h>\n\n"
@@ -978,10 +1045,15 @@ def _render_rs_c_ffi(sig: "ExportedSignature") -> tuple[str, str | None]:
     c_ret = _dafny_to_c_type(ret_t)
     rs_ffi = (
         f"\n#[no_mangle]\npub extern \"C\" fn {c_fn}({rs_params}) -> {rs_ret} {{\n"
-        f"    {sig.python_name}({call_args})\n}}\n"
+        f"    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {sig.python_name}({call_args}))) {{\n"
+        f"        Ok(val) => val,\n"
+        f"        Err(_) => std::process::abort(),\n"
+        f"    }}\n}}\n"
     )
     c_header = (
-        f"/* C-ABI header for formally verified `{sig.method_name}` (Witness). */\n"
+        f"/* C-ABI header for formally verified `{sig.method_name}` (Witness).\n"
+        f" * Boundary safety: Dafny int/nat values are narrowed to signed 64-bit int64_t;\n"
+        f" * out-of-range outputs or negative inputs to nat parameters trap via abort() rather than wrapping. */\n"
         f"#ifndef WITNESS_{sig.python_name.upper()}_H\n"
         f"#define WITNESS_{sig.python_name.upper()}_H\n\n"
         f"#include <stdbool.h>\n#include <stdint.h>\n\n"
@@ -1024,6 +1096,32 @@ def _render_rs_wrapper(
 
     ffi_block, c_header = _render_rs_c_ffi(sig)
 
+    combined_rs = dt_block + "\n" + body
+    rs_boundary_helpers: list[str] = []
+    if "witness_checked_i64(" in combined_rs:
+        rs_boundary_helpers.append(
+            "#[allow(dead_code)]\n"
+            "fn witness_checked_i64(v: &dafny_runtime::DafnyInt) -> i64 {\n"
+            "    let min = dafny_runtime::DafnyInt::from(i64::MIN);\n"
+            "    let max = dafny_runtime::DafnyInt::from(i64::MAX);\n"
+            "    if v < &min || v > &max {\n"
+            '        panic!("witness: Dafny integer {:?} overflows i64 boundary", v);\n'
+            "    }\n"
+            "    i64::from(v.clone())\n"
+            "}"
+        )
+    if "witness_checked_nat(" in combined_rs:
+        rs_boundary_helpers.append(
+            "#[allow(dead_code)]\n"
+            "fn witness_checked_nat(v: i64) -> dafny_runtime::DafnyInt {\n"
+            "    if v < 0 {\n"
+            '        panic!("witness: negative value {} violates Dafny nat boundary", v);\n'
+            "    }\n"
+            "    dafny_runtime::DafnyInt::from(v)\n"
+            "}"
+        )
+    rs_boundary_block = ("\n\n".join(rs_boundary_helpers) + "\n\n") if rs_boundary_helpers else ""
+
     lib_rs = f"""//! Formally verified against its Dafny contract (`{sig.python_name}`) exported by Witness.
 //! Source:    {source_name} (sha256:{source_sha256[:16]})
 //! Toolchain: {toolchain}
@@ -1031,7 +1129,7 @@ def _render_rs_wrapper(
 #[allow(warnings, nonstandard_style)]
 mod compiled;
 {rc_import}
-{dt_block}/// Execute the formally verified Dafny `{sig.method_name}` implementation.
+{rs_boundary_block}{dt_block}/// Execute the formally verified Dafny `{sig.method_name}` implementation.
 pub fn {sig.python_name}({rs_params}) -> {rs_ret} {{
 {body}
 }}
@@ -1227,7 +1325,9 @@ def _java_to_dafny_expr(var_expr: str, dafny_type: str, dt_map: dict[str, "Datat
         args = ", ".join(_java_to_dafny_expr(f"{var_expr}.item{i}()", el, dt_map, internal_pkg) for i, el in enumerate(tup))
         targs = ", ".join(_java_dafny_type(el, dt_names, internal_pkg) for el in tup)
         return f"dafny.Tuple{len(tup)}.<{targs}>create({args})"
-    if t in ("nat", "int"):
+    if t == "nat":
+        return f"witnessCheckedNat({var_expr})"
+    if t == "int":
         return f"java.math.BigInteger.valueOf({var_expr})"
     if t == "bool":
         return var_expr
@@ -1425,6 +1525,17 @@ def _render_java_wrapper(
     else:
         body = f"    {internal_pkg}.__default.{sig.method_name}({call_args});"
 
+    java_boundary_block = ""
+    if "witnessCheckedNat(" in (helper_block + "\n" + body):
+        java_boundary_block = (
+            "  private static java.math.BigInteger witnessCheckedNat(long value) {\n"
+            "    if (value < 0L) {\n"
+            '      throw new IllegalArgumentException("witness: negative value " + value + " violates Dafny nat boundary");\n'
+            "    }\n"
+            "    return java.math.BigInteger.valueOf(value);\n"
+            "  }\n\n"
+        )
+
     return f"""// Formally verified against its Dafny contract (`{class_name}`) exported by Witness.
 // Source:    {source_name} (sha256:{source_sha256[:16]})
 // Toolchain: {toolchain}
@@ -1435,7 +1546,7 @@ package witness.verified;
 public final class {class_name} {{
   private {class_name}() {{}}
 
-{type_block}{tuple_record_block}{helper_block}  /** Execute the formally verified Dafny `{sig.method_name}` implementation. */
+{type_block}{tuple_record_block}{java_boundary_block}{helper_block}  /** Execute the formally verified Dafny `{sig.method_name}` implementation. */
   public static {java_ret} {java_method}({java_params}) {{
 {body}
   }}

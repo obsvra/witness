@@ -170,9 +170,38 @@ def _resolve_bedrock_bearer_token() -> str | None:
     return None
 
 
-def _local_uses_json_schema() -> bool:
+def _local_structured_mode() -> str:
     mode = (os.environ.get("WITNESS_LOCAL_STRUCTURED_MODE") or "json_schema").strip().lower()
-    return mode not in ("tool_choice", "tools", "function")
+    if mode in ("prompt_json", "json_prompt", "plain_json"):
+        return "prompt_json"
+    if mode in ("tool_required", "required"):
+        return "tool_required"
+    if mode in ("tool_choice", "tools", "function"):
+        return "tool_choice"
+    return "json_schema"
+
+
+def _local_max_tokens(default_min: int, requested: int) -> int:
+    raw = (os.environ.get("WITNESS_LOCAL_MAX_TOKENS") or "").strip()
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return max(requested, default_min)
+
+
+def _local_reasoning_effort() -> str | None:
+    raw = (os.environ.get("WITNESS_LOCAL_REASONING_EFFORT") or "").strip().lower()
+    if raw in ("none", "minimal", "low", "medium", "high"):
+        return raw
+    return None
+
+
+def _local_uses_json_schema() -> bool:
+    return _local_structured_mode() == "json_schema"
 
 
 def infer_provider(model: str, explicit_provider: str | None = None) -> str:
@@ -446,24 +475,98 @@ def _build_client(provider: str) -> Any:
     raise ValueError(f"Unsupported LLM provider {provider!r}")
 
 
-def _call_anthropic(request: StructuredRequest, client: Any) -> dict[str, Any]:
+def build_provider_client(provider: str) -> Any:
+    """Construct the official SDK client for `provider` from current env vars."""
+    return _build_client(provider)
+
+
+def build_anthropic_message_params(request: StructuredRequest) -> dict[str, Any]:
+    """Build Anthropic Messages API parameters for a `StructuredRequest`."""
     tool = {
         "name": request.tool_name,
         "description": request.tool_description,
         "input_schema": request.json_schema,
     }
-    response = client.messages.create(
-        model=request.model,
-        max_tokens=request.max_tokens,
-        system=request.system_prompt,
-        tools=[tool],
-        tool_choice={"type": "tool", "name": request.tool_name},
-        messages=[{"role": "user", "content": request.user_content}],
-    )
-    for block in response.content:
-        if getattr(block, "type", None) == "tool_use":
-            return block.input
-    raise ValueError(f"Anthropic model did not return a tool_use block for {request.tool_name!r}")
+    return {
+        "model": request.model,
+        "max_tokens": request.max_tokens,
+        "system": request.system_prompt,
+        "tools": [tool],
+        "tool_choice": {"type": "tool", "name": request.tool_name},
+        "messages": [{"role": "user", "content": request.user_content}],
+    }
+
+
+def parse_anthropic_structured_response(message: Any, tool_name: str) -> dict[str, Any]:
+    """Extract structured tool_use input dict from an Anthropic Message object or dict."""
+    content = message.get("content", []) if isinstance(message, dict) else getattr(message, "content", [])
+    for block in content or []:
+        btype = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+        if btype == "tool_use":
+            binput = block.get("input") if isinstance(block, dict) else getattr(block, "input", None)
+            if isinstance(binput, dict):
+                return binput
+    raise ValueError(f"Anthropic model did not return a tool_use block for {tool_name!r}")
+
+
+def _call_anthropic(request: StructuredRequest, client: Any) -> dict[str, Any]:
+    response = client.messages.create(**build_anthropic_message_params(request))
+    return parse_anthropic_structured_response(response, request.tool_name)
+
+
+_XML_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\s*(.*?)\s*</parameter>", re.DOTALL | re.IGNORECASE)
+
+
+def _extract_xml_tool_call(raw_text: str) -> dict[str, Any] | None:
+    """Parse raw `<tool_call>` XML/JSON blocks leaked by local inference servers.
+
+    Handles both Qwen3/Qwen4 `<function=...><parameter=k>v</parameter></function>`
+    blocks (including repeated list-valued `<parameter=...>` tags) and JSON-style
+    `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` blocks.
+    """
+    cleaned = _THINK_BLOCK_RE.sub("", raw_text).strip()
+    blocks = _XML_TOOL_CALL_RE.findall(cleaned)
+    if not blocks and "<parameter=" in cleaned:
+        blocks = [cleaned]
+    for block in blocks:
+        params = _XML_PARAM_RE.findall(block)
+        if params:
+            parsed: dict[str, Any] = {}
+            for key, raw_val in params:
+                val_str = raw_val.strip()
+                try:
+                    val: Any = json.loads(val_str)
+                except json.JSONDecodeError:
+                    val = val_str
+                if key in parsed:
+                    existing = parsed[key]
+                    if isinstance(existing, list) and isinstance(val, list):
+                        existing.extend(val)
+                    elif isinstance(existing, list):
+                        existing.append(val)
+                    elif isinstance(val, list):
+                        parsed[key] = [existing, *val]
+                    else:
+                        parsed[key] = [existing, val]
+                else:
+                    parsed[key] = val
+            if parsed:
+                return parsed
+        try:
+            obj = json.loads(block.strip())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            args = obj.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = None
+            if isinstance(args, dict):
+                return args
+    return None
 
 
 def _extract_json_object(raw_text: str, *, model: str) -> dict[str, Any]:
@@ -497,10 +600,13 @@ def _call_openai_compat(
     sleep_fn: Callable[[float], None] = time.sleep,
     *,
     use_json_schema: bool = False,
+    structured_mode: str | None = None,
+    is_local: bool = False,
 ) -> dict[str, Any]:
     wire_model = _strip_local_prefix(request.model)
+    mode = structured_mode or ("json_schema" if use_json_schema else "tool_choice")
     kwargs: dict[str, Any]
-    if use_json_schema:
+    if mode == "json_schema":
         # Local servers (Ollama, vLLM, LM Studio, llama.cpp) enforce JSON Schema
         # reliably via GBNF / structured decoding in `response_format`, whereas
         # forced named `tool_choice` is often unsupported or ignored.
@@ -510,7 +616,7 @@ def _call_openai_compat(
         )
         kwargs = {
             "model": wire_model,
-            "max_tokens": max(request.max_tokens, 4096),
+            "max_tokens": _local_max_tokens(4096, request.max_tokens) if is_local else max(request.max_tokens, 4096),
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": request.user_content},
@@ -524,6 +630,28 @@ def _call_openai_compat(
                 },
             },
         }
+    elif mode == "prompt_json":
+        # Prompt-guided JSON without GBNF `response_format` or `tools`: lets
+        # local thinking models (e.g. Qwen4, Inkling-2 in LM Studio) use full
+        # chain-of-thought reasoning without GBNF suppressing `<think>` or
+        # server-side tool-call parsers dropping/corrupting tool invocations.
+        schema_prompt = (
+            f"{request.system_prompt}\n\n"
+            f"Do NOT call any tools and do NOT write prose outside the JSON.\n"
+            f"Respond with a single valid JSON object matching this exact JSON Schema for `{request.tool_name}`:\n"
+            f"```json\n{json.dumps(request.json_schema, indent=2)}\n```"
+        )
+        kwargs = {
+            "model": wire_model,
+            "max_tokens": _local_max_tokens(16384, request.max_tokens),
+            "messages": [
+                {"role": "system", "content": schema_prompt},
+                {"role": "user", "content": request.user_content},
+            ],
+        }
+        effort = _local_reasoning_effort()
+        if effort is not None:
+            kwargs["reasoning_effort"] = effort
     else:
         tool = {
             "type": "function",
@@ -533,6 +661,11 @@ def _call_openai_compat(
                 "parameters": request.json_schema,
             },
         }
+        tool_choice: Any = (
+            "required"
+            if mode == "tool_required"
+            else {"type": "function", "function": {"name": request.tool_name}}
+        )
         kwargs = {
             "model": wire_model,
             "messages": [
@@ -540,12 +673,22 @@ def _call_openai_compat(
                 {"role": "user", "content": request.user_content},
             ],
             "tools": [tool],
-            "tool_choice": {"type": "function", "function": {"name": request.tool_name}},
+            "tool_choice": tool_choice,
         }
+        if is_local:
+            kwargs["max_tokens"] = _local_max_tokens(16384, request.max_tokens)
+            effort = _local_reasoning_effort()
+            if effort is not None:
+                kwargs["reasoning_effort"] = effort
+
+    if is_local and request.thinking_budget is not None:
+        kwargs["extra_body"] = {"thinking_budget": request.thinking_budget}
 
     # Retry on confirmed OpenRouter free-tier transient failure: response with
     # choices=None/empty and no exception raised. Also fall back once from
-    # strict `json_schema` to `json_object` for older local servers.
+    # strict `json_schema` to `json_object` for older local servers, and from
+    # named function `tool_choice` to `"required"` for local servers (e.g.
+    # LM Studio) that reject object-shaped `tool_choice` with HTTP 400.
     last_detail = None
     response = None
     for attempt in range(1, MAX_OPENAI_EMPTY_RETRIES + 1):
@@ -554,7 +697,7 @@ def _call_openai_compat(
         except Exception as exc:
             err_lower = str(exc).lower()
             if (
-                use_json_schema
+                mode == "json_schema"
                 and kwargs.get("response_format", {}).get("type") == "json_schema"
                 and ("json_schema" in err_lower or "response_format" in err_lower)
             ):
@@ -568,6 +711,13 @@ def _call_openai_compat(
                     {"role": "user", "content": request.user_content},
                 ]
                 kwargs["response_format"] = {"type": "json_object"}
+                candidate = client.chat.completions.create(**kwargs)
+            elif (
+                is_local
+                and isinstance(kwargs.get("tool_choice"), dict)
+                and ("400" in err_lower or "bad request" in err_lower or "tool_choice" in err_lower)
+            ):
+                kwargs["tool_choice"] = "required"
                 candidate = client.chat.completions.create(**kwargs)
             else:
                 raise
@@ -594,8 +744,32 @@ def _call_openai_compat(
         return data
 
     content = getattr(message, "content", None)
-    if use_json_schema and isinstance(content, str) and content.strip():
-        return _extract_json_object(content, model=wire_model)
+    if mode in ("json_schema", "prompt_json"):
+        if isinstance(content, str) and content.strip():
+            return _extract_json_object(content, model=wire_model)
+        # Some local servers (e.g. LM Studio with thinking templates under GBNF)
+        # place the grammar-constrained JSON inside `reasoning_content` / `reasoning`
+        # while leaving `content` empty.
+        for attr in ("reasoning_content", "reasoning"):
+            alt = getattr(message, attr, None)
+            if isinstance(alt, str) and alt.strip():
+                return _extract_json_object(alt, model=wire_model)
+    elif is_local:
+        for text in (
+            content,
+            getattr(message, "reasoning_content", None),
+            getattr(message, "reasoning", None),
+        ):
+            if not isinstance(text, str) or not text.strip():
+                continue
+            xml_data = _extract_xml_tool_call(text)
+            if xml_data is not None:
+                return xml_data
+        if isinstance(content, str) and content.strip():
+            try:
+                return _extract_json_object(content, model=wire_model)
+            except ValueError:
+                pass
 
     raise ValueError(f"Model ignored tool_choice; got plain content instead: {content!r}")
 
@@ -611,6 +785,97 @@ def _default_gemini_thinking_budget() -> int | None:
         return int(stripped)
     except ValueError:
         return GEMINI_DEFAULT_THINKING_BUDGET
+
+
+def build_gemini_generate_config(
+    request: StructuredRequest,
+    *,
+    thinking_budget: int | None = None,
+    max_output_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Build Gemini `GenerateContentConfig` kwargs for a `StructuredRequest`."""
+    from google.genai import types
+
+    budget = (
+        thinking_budget
+        if thinking_budget is not None
+        else (
+            request.thinking_budget
+            if request.thinking_budget is not None
+            else _default_gemini_thinking_budget()
+        )
+    )
+    max_out = max_output_tokens or max(
+        request.max_tokens,
+        (budget + max(request.max_tokens, 8192)) if budget is not None else GEMINI_MIN_OUTPUT_TOKENS,
+        GEMINI_MIN_OUTPUT_TOKENS,
+    )
+    config_kwargs: dict[str, Any] = {
+        "max_output_tokens": max_out,
+        "response_mime_type": "application/json",
+        "response_json_schema": request.json_schema,
+    }
+    if request.cached_content:
+        # Gemini disallows passing system_instruction alongside cached_content
+        # because the system prompt lives inside the cached context resource.
+        config_kwargs["cached_content"] = request.cached_content
+    else:
+        config_kwargs["system_instruction"] = request.system_prompt
+
+    if budget is not None:
+        config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=budget)
+    return config_kwargs
+
+
+def _gemini_response_diag(response: Any) -> tuple[str, bool]:
+    candidates = getattr(response, "candidates", None) or []
+    finish_reason = getattr(candidates[0], "finish_reason", None) if candidates else None
+    usage = getattr(response, "usage_metadata", None)
+    thoughts = getattr(usage, "thoughts_token_count", None) if usage else None
+    diag_suffix = f" (finish_reason={finish_reason}, thoughts_tokens={thoughts})" if finish_reason or thoughts else ""
+    hit_max_tokens = "MAX_TOKENS" in str(finish_reason or "").upper()
+    return diag_suffix, hit_max_tokens
+
+
+def parse_gemini_structured_response(response: Any, request: StructuredRequest) -> dict[str, Any]:
+    """Parse structured JSON output from a Gemini GenerateContentResponse."""
+    parsed = getattr(response, "parsed", None)
+    if isinstance(parsed, dict):
+        return parsed
+
+    diag_suffix, _ = _gemini_response_diag(response)
+    raw_text = getattr(response, "text", None)
+    if not raw_text:
+        candidates = getattr(response, "candidates", None) or []
+        if candidates:
+            content = getattr(candidates[0], "content", None)
+            parts = getattr(content, "parts", None) or []
+            raw_text = "".join(getattr(p, "text", "") or "" for p in parts).strip() or None
+    if not raw_text:
+        raise ValueError(
+            f"Gemini model {request.model!r} returned empty text for structured output "
+            f"{request.tool_name!r}{diag_suffix}"
+        )
+
+    try:
+        data = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        fence_match = _JSON_FENCE_RE.search(raw_text)
+        if fence_match:
+            try:
+                data = json.loads(fence_match.group(1))
+            except json.JSONDecodeError:
+                raise ValueError(
+                    f"Gemini model {request.model!r} returned invalid JSON{diag_suffix}: {raw_text[:200]!r}"
+                ) from exc
+        else:
+            raise ValueError(
+                f"Gemini model {request.model!r} returned invalid JSON{diag_suffix}: {raw_text[:200]!r}"
+            ) from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object from Gemini structured output, got {type(data).__name__}")
+    return data
 
 
 def _call_gemini(request: StructuredRequest, client: Any) -> dict[str, Any]:
@@ -640,74 +905,25 @@ def _call_gemini(request: StructuredRequest, client: Any) -> dict[str, Any]:
 
     last_error: ValueError | None = None
     for idx, (budget, max_out) in enumerate(attempts):
-        config_kwargs: dict[str, Any] = {
-            "max_output_tokens": max_out,
-            "response_mime_type": "application/json",
-            "response_json_schema": request.json_schema,
-        }
-        if request.cached_content:
-            # Gemini disallows passing system_instruction alongside cached_content
-            # because the system prompt lives inside the cached context resource.
-            config_kwargs["cached_content"] = request.cached_content
-        else:
-            config_kwargs["system_instruction"] = request.system_prompt
-
-        if budget is not None:
-            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=budget)
-
+        config_kwargs = build_gemini_generate_config(
+            request,
+            thinking_budget=budget,
+            max_output_tokens=max_out,
+        )
         config = types.GenerateContentConfig(**config_kwargs)
         response = client.models.generate_content(
             model=request.model,
             contents=request.user_content,
             config=config,
         )
-
-        parsed = getattr(response, "parsed", None)
-        if isinstance(parsed, dict):
-            return parsed
-
-        candidates = getattr(response, "candidates", None) or []
-        finish_reason = getattr(candidates[0], "finish_reason", None) if candidates else None
-        usage = getattr(response, "usage_metadata", None)
-        thoughts = getattr(usage, "thoughts_token_count", None) if usage else None
-        diag_suffix = f" (finish_reason={finish_reason}, thoughts_tokens={thoughts})" if finish_reason or thoughts else ""
-        hit_max_tokens = "MAX_TOKENS" in str(finish_reason or "").upper()
-
-        raw_text = getattr(response, "text", None)
-        if not raw_text:
-            last_error = ValueError(
-                f"Gemini model {request.model!r} returned empty text for structured output "
-                f"{request.tool_name!r}{diag_suffix}"
-            )
+        _, hit_max_tokens = _gemini_response_diag(response)
+        try:
+            return parse_gemini_structured_response(response, request)
+        except ValueError as exc:
+            last_error = exc
             if hit_max_tokens and idx + 1 < len(attempts):
                 continue
-            raise last_error
-
-        try:
-            data = json.loads(raw_text)
-        except json.JSONDecodeError as exc:
-            fence_match = _JSON_FENCE_RE.search(raw_text)
-            if fence_match:
-                try:
-                    data = json.loads(fence_match.group(1))
-                except json.JSONDecodeError:
-                    last_error = ValueError(
-                        f"Gemini model {request.model!r} returned invalid JSON{diag_suffix}: {raw_text[:200]!r}"
-                    )
-                    if hit_max_tokens and idx + 1 < len(attempts):
-                        continue
-                    raise last_error from exc
-            else:
-                last_error = ValueError(
-                    f"Gemini model {request.model!r} returned invalid JSON{diag_suffix}: {raw_text[:200]!r}"
-                )
-                if hit_max_tokens and idx + 1 < len(attempts):
-                    continue
-                raise last_error from exc
-
-        if not isinstance(data, dict):
-            raise ValueError(f"Expected JSON object from Gemini structured output, got {type(data).__name__}")
-        return data
+            raise
 
     assert last_error is not None
     raise last_error
@@ -852,11 +1068,13 @@ def call_structured(
             return _call_bedrock(request, client, sleep_fn=sleep_fn)
         if hasattr(client, "chat"):
             resolved_provider = infer_provider(request.model, request.provider)
+            local = resolved_provider == "local"
             return _call_openai_compat(
                 request,
                 client,
                 sleep_fn=sleep_fn,
-                use_json_schema=(resolved_provider == "local" and _local_uses_json_schema()),
+                structured_mode=_local_structured_mode() if local else "tool_choice",
+                is_local=local,
             )
         raise TypeError(
             "Injected client must expose one of .call_structured, .models (Gemini), "
@@ -871,9 +1089,11 @@ def call_structured(
         return _call_anthropic(request, real_client)
     if provider == "bedrock":
         return _call_bedrock(request, real_client, sleep_fn=sleep_fn)
+    local = provider == "local"
     return _call_openai_compat(
         request,
         real_client,
         sleep_fn=sleep_fn,
-        use_json_schema=(provider == "local" and _local_uses_json_schema()),
+        structured_mode=_local_structured_mode() if local else "tool_choice",
+        is_local=local,
     )

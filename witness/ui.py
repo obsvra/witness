@@ -34,9 +34,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
-from witness.build import SUPPORTED_TARGETS, BuildResult, build_verified, format_js_import_path
-from witness.confirm import ConfirmationResult, Decision, _log_decision, render_finding
-from witness.converge import DEFAULT_MAX_ROUNDS, ConvergenceResult, converge_spec
+from witness.batch import (
+    create_batch,
+    pick_next_work_items,
+    summarize_batch,
+)
+from witness.build import SUPPORTED_TARGETS, BuildResult, build_verified
+from witness.confirm import ConfirmationResult, Decision, _log_decision
+from witness.converge import DEFAULT_MAX_ROUNDS, ConvergenceResult
 from witness.critique import Finding
 from witness.draft import DraftSpec
 from witness.envfile import load_env
@@ -44,15 +49,63 @@ from witness.implement import ImplementResult, implement_and_verify
 from witness.lock import lock_spec, write_locked_spec
 from witness.manifest import RepoManifest, discover_manifest
 from witness.ontology import OntologyModel
+from witness.presenter import DEFER_REASONS, REJECT_REASONS
+from witness.provider_batch import (
+    cancel_batch_wave,
+    collect_all_active_waves,
+    collect_batch_wave,
+    submit_batch_wave,
+)
 from witness.repo_verify import (
     RepoVerifyReport,
     render_markdown_summary,
     topological_order,
     verify_repo,
 )
+from witness.review import (
+    ReviewToken,
+    create_review_token,
+    export_review_html,
+    export_review_packet,
+    format_review_url,
+    import_review_packet,
+    is_token_expired,
+    list_review_tokens,
+    resolve_review_token,
+    revoke_review_token,
+    scope_session_snapshot_for_token,
+    token_allows_session,
+)
 from witness.sanity_gate import DEFAULT_DAFNY_PATH
+from witness.session import (
+    STATUS_AWAITING_CONFIRMATION,
+    STATUS_CONFLICT_RESOLUTION,
+    STATUS_LOCKED,
+    STATUS_QUEUED,
+    Respondent,
+    SessionRecord,
+    SessionStore,
+    advance_session_step,
+    can_resolve_conflict,
+    cancel_session as cancel_durable_session,
+    create_session as create_durable_session,
+    default_respondent,
+    format_import_snippet,
+    is_finding_assigned_to,
+    parse_respondent_spec,
+    ratify_session as ratify_durable_session,
+    record_ambiguities as record_durable_ambiguities,
+    record_decisions as record_durable_decisions,
+    rel_display,
+    resolve_conflicts as resolve_durable_conflicts,
+    retry_session as retry_durable_session,
+    serialize_finding,
+    serialize_spec_summary,
+    to_snake_case,
+)
 from witness.syntax_gate import SyntaxCheckResult
 from witness.testgen import generate_boundary_tests
+from witness.triage import triage_requirement, triage_result_to_dict
 
 STATIC_DIR = Path(__file__).resolve().parent / "ui_static"
 DEFAULT_HOST = "127.0.0.1"
@@ -62,6 +115,9 @@ _ALLOWED_STATIC = {
     "index.html": "text/html; charset=utf-8",
     "app.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+    "review.html": "text/html; charset=utf-8",
+    "review.css": "text/css; charset=utf-8",
+    "review.js": "application/javascript; charset=utf-8",
     "favicon.svg": "image/svg+xml",
 }
 
@@ -71,92 +127,11 @@ _ALLOWED_INSPECT_EXTS = {
 }
 
 
-def _to_snake_case(name: str) -> str:
-    import re
-
-    s = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
-    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s).lower()
-
-
-def _to_camel_case(name: str) -> str:
-    return name[:1].lower() + name[1:] if name else name
-
-
-def _rel_display(path: Path | None, repo_root: Path) -> str | None:
-    if path is None:
-        return None
-    try:
-        return path.resolve().relative_to(repo_root.resolve()).as_posix()
-    except ValueError:
-        return str(path)
-
-
-def _format_import_snippet(res: BuildResult, repo_root: Path) -> str:
-    if res.wrapper_path is None:
-        return ""
-    rel = _rel_display(res.wrapper_path, repo_root) or str(res.wrapper_path)
-    art = _rel_display(res.artifact_dir, repo_root) or str(res.artifact_dir)
-    if res.target in ("js", "ts"):
-        camel = _to_camel_case(res.method_name)
-        return f'import {{ {camel} }} from "{format_js_import_path(res.wrapper_path, repo_root)}";'
-    if res.target == "rs":
-        snake = _to_snake_case(res.method_name)
-        return f'witness_{snake} = {{ path = "{art}" }}\n// Rust: witness_{snake}::{snake}(...)'
-    if res.target == "go":
-        snake = _to_snake_case(res.method_name)
-        return f'// Go module: {art}\n// import {snake.replace("_", "")} "witness/verified/{snake}"'
-    if res.target == "cs":
-        return f"// .NET library: {art}\nusing Witness.Verified;\n{res.method_name}Verified.{res.method_name}(...);"
-    if res.target == "java":
-        camel = _to_camel_case(res.method_name)
-        return f"// Java 17+ project: {art}\nimport witness.verified.{res.method_name};\n{res.method_name}.{camel}(...);"
-    mod_name = res.wrapper_path.stem
-    parent_name = res.out_dir.name
-    return f"from {parent_name}.{mod_name} import {mod_name}"
-
-
-def _serialize_spec_summary(spec: DraftSpec) -> dict[str, Any]:
-    params_str = ", ".join(
-        f"{p['name']}: {p['type']}" if isinstance(p, dict) else f"{p[0]}: {p[1]}"
-        for p in spec.parameters
-    )
-    sig = f"{spec.method_name}({params_str}) -> {spec.return_name}: {spec.return_type}"
-    return {
-        "method_name": spec.method_name,
-        "signature": sig,
-        "requires_count": len(spec.requires),
-        "ensures_count": len(spec.ensures),
-        "datatypes": [dt["name"] if isinstance(dt, dict) else dt[0] for dt in spec.datatypes],
-        "raw_dfy": spec.to_dafny(),
-    }
-
-
-def _serialize_finding(index: int, spec: DraftSpec, f: Finding) -> dict[str, Any]:
-    call_args = ", ".join(f"{k}={v}" for k, v in f.inputs.items())
-    if f.output:
-        headline = f"Calling {spec.method_name}({call_args}) returns {f.output}"
-        question = "Does this match your intent?"
-    else:
-        headline = f"For {spec.method_name}({call_args})"
-        question = "Is this assumption correct?"
-    detail = f.gate_detail or ""
-    source = (
-        "symbolic"
-        if ("symbolic" in detail.lower() or "symbolic" in (f.spec_justification or "").lower())
-        else ("scope" if f.category.upper() == "C" else "concrete")
-    )
-    return {
-        "index": index,
-        "category": f.category,
-        "source": source,
-        "headline": headline,
-        "question": question,
-        "human_concern": f.human_concern,
-        "inputs": dict(f.inputs),
-        "output": f.output,
-        "gate_detail": detail,
-        "prompt_text": render_finding(spec, f),
-    }
+_serialize_spec_summary = serialize_spec_summary
+_serialize_finding = serialize_finding
+_rel_display = rel_display
+_to_snake_case = to_snake_case
+_format_import_snippet = format_import_snippet
 
 
 class _SessionCancelled(Exception):
@@ -250,32 +225,190 @@ class InterviewSession:
             }
 
 
+class _WorkerPool:
+    """Lazy, bounded background worker pool draining durable SessionStore compute steps."""
+
+    def __init__(
+        self,
+        store: SessionStore,
+        max_workers: int,
+        step_executor: Callable[[str], None],
+    ) -> None:
+        self._store = store
+        self._max_workers = max(1, int(max_workers))
+        self._step_executor = step_executor
+        self._cond = threading.Condition()
+        self._stop = False
+        self._threads: list[threading.Thread] = []
+        self._in_flight: set[str] = set()
+        self._prove_all = False
+        self._prove_batches: set[str] = set()
+
+    def _ensure_started(self) -> None:
+        if self._threads or self._stop:
+            return
+        for idx in range(self._max_workers):
+            t = threading.Thread(
+                target=self._worker_loop,
+                name=f"witness-ui-worker-{idx}",
+                daemon=True,
+            )
+            t.start()
+            self._threads.append(t)
+
+    def wake(self, *, prove_only: bool = False, batch_id: str | None = None) -> None:
+        with self._cond:
+            if self._stop:
+                return
+            self._ensure_started()
+            if prove_only:
+                if batch_id:
+                    self._prove_batches.add(batch_id)
+                else:
+                    self._prove_all = True
+            self._cond.notify_all()
+
+    def _pick_next(self) -> SessionRecord | None:
+        with self._cond:
+            excluded = set(self._in_flight)
+            prove_all = self._prove_all
+            prove_batches = set(self._prove_batches)
+
+        # Standard human-gate-first work first (`queued`, then `locked` with auto_prove=True)
+        items = pick_next_work_items(self._store, prove_only=False, exclude_ids=excluded)
+        if items:
+            return items[0]
+
+        # Explicit prove-only triggers (after --lock-only)
+        if prove_all:
+            locked = pick_next_work_items(self._store, prove_only=True, exclude_ids=excluded)
+            if locked:
+                return locked[0]
+        for bid in prove_batches:
+            locked = pick_next_work_items(
+                self._store, batch_id=bid, prove_only=True, exclude_ids=excluded
+            )
+            if locked:
+                return locked[0]
+        return None
+
+    def _worker_loop(self) -> None:
+        while True:
+            with self._cond:
+                if self._stop:
+                    return
+            cand = self._pick_next()
+            if cand is None:
+                with self._cond:
+                    if self._stop:
+                        return
+                    if not self._in_flight:
+                        self._prove_all = False
+                        self._prove_batches.clear()
+                    self._cond.wait(timeout=2.0)
+                continue
+
+            with self._cond:
+                if self._stop or cand.id in self._in_flight:
+                    continue
+                self._in_flight.add(cand.id)
+
+            try:
+                self._step_executor(cand.id)
+            finally:
+                with self._cond:
+                    self._in_flight.discard(cand.id)
+                    self._cond.notify_all()
+
+    def is_idle(self) -> bool:
+        with self._cond:
+            if self._in_flight:
+                return False
+        if pick_next_work_items(self._store, prove_only=False):
+            return False
+        return True
+
+    def shutdown(self, timeout: float = 2.0) -> None:
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+            threads = list(self._threads)
+        for t in threads:
+            t.join(timeout=timeout)
+
+
 class WitnessUIState:
-    """In-memory controller backing the local Witness HTTP UI."""
+    """Persistent + legacy controller backing the local Witness HTTP UI."""
 
     def __init__(
         self,
         repo_root: Path,
         *,
         manifest_path: Path | None = None,
-        converge_fn: Callable[..., ConvergenceResult] = converge_spec,
-        implement_fn: Callable[..., ImplementResult] = implement_and_verify,
+        converge_fn: Callable[..., ConvergenceResult] | None = None,
+        ontology_fn: Callable[..., Any] | None = None,
+        round_fn: Callable[..., Any] | None = None,
+        implement_fn: Callable[..., ImplementResult] | None = None,
         verify_repo_fn: Callable[[RepoManifest], RepoVerifyReport] = verify_repo,
-        build_fn: Callable[..., BuildResult] = build_verified,
-        testgen_fn: Callable[..., Any] = generate_boundary_tests,
+        build_fn: Callable[..., BuildResult] | None = None,
+        testgen_fn: Callable[..., Any] | None = None,
+        triage_fn: Callable[..., Any] = triage_requirement,
+        worker_concurrency: int | None = None,
+        auto_resume: bool = True,
+        batch_backend: Any = None,
     ) -> None:
         self.repo_root = Path(repo_root).resolve()
         self.manifest_path = manifest_path
         self._converge_fn = converge_fn
+        self._ontology_fn = ontology_fn
+        self._round_fn = round_fn
         self._implement_fn = implement_fn
         self._verify_repo_fn = verify_repo_fn
         self._build_fn = build_fn
         self._testgen_fn = testgen_fn
+        self._triage_fn = triage_fn
+        self._batch_backend = batch_backend
+
+        self.store = SessionStore(self.repo_root)
+        self.store.recover_interrupted_sessions()
+
+        default_conc = 1 if os.environ.get("WITNESS_LOCAL_BASE_URL", "").strip() else 2
+        self._worker_pool = _WorkerPool(
+            self.store,
+            max_workers=worker_concurrency if worker_concurrency is not None else default_conc,
+            step_executor=self._execute_durable_step,
+        )
 
         self._lock = threading.Lock()
         self._sessions: dict[str, InterviewSession] = {}
         self._last_repo_report: RepoVerifyReport | None = None
         self._last_repo_markdown: str | None = None
+
+        if self._converge_fn is None and auto_resume and pick_next_work_items(self.store):
+            self._worker_pool.wake()
+
+    def shutdown(self) -> None:
+        self._worker_pool.shutdown()
+
+    def _execute_durable_step(self, session_id: str) -> None:
+        try:
+            advance_session_step(
+                self.store,
+                session_id,
+                ontology_fn=self._ontology_fn,
+                round_fn=self._round_fn,
+                implement_fn=self._implement_fn,
+                testgen_fn=self._testgen_fn,
+                build_fn=self._build_fn,
+            )
+        except Exception as exc:
+            rec = self.store.load_session(session_id)
+            if rec is not None and rec.status != "cancelled":
+                rec.status = "failed"
+                rec.failure_status = "worker_error"
+                rec.error = str(exc)
+                rec.add_event(f"Unexpected worker error: {exc}", kind="error")
+                self.store.save_session(rec)
 
     def _load_manifest(self) -> RepoManifest:
         if self.manifest_path is not None:
@@ -362,7 +495,8 @@ class WitnessUIState:
         if not resolved.exists() or resolved.suffix != ".dfy":
             raise FileNotFoundError(f"Dafny source not found: {rel_dfy_path}")
         out_dir = self.repo_root / "dist" / "verified"
-        res = self._build_fn(resolved, target=target, out_dir=out_dir)
+        runner = self._build_fn or build_verified
+        res = runner(resolved, target=target, out_dir=out_dir)
         if not res.success:
             return {"success": False, "target": target, "error": res.error}
         return {
@@ -396,14 +530,20 @@ class WitnessUIState:
 
     def list_sessions(self) -> list[dict[str, Any]]:
         with self._lock:
-            sessions = sorted(self._sessions.values(), key=lambda s: s.created_at, reverse=True)
-        return [s.summary() for s in sessions]
+            legacy = [s.summary() for s in self._sessions.values()]
+            legacy_ids = set(self._sessions.keys())
+        durable = [s.summary() for s in self.store.list_sessions() if s.id not in legacy_ids]
+        combined = legacy + durable
+        combined.sort(key=lambda s: float(s.get("created_at") or 0), reverse=True)
+        return combined
 
-    def get_session(self, session_id: str) -> InterviewSession | None:
+    def get_session(self, session_id: str) -> InterviewSession | SessionRecord | None:
         with self._lock:
-            return self._sessions.get(session_id)
+            if session_id in self._sessions:
+                return self._sessions[session_id]
+        return self.store.load_session(session_id)
 
-    def start_session(self, payload: dict[str, Any]) -> InterviewSession:
+    def start_session(self, payload: dict[str, Any]) -> InterviewSession | SessionRecord:
         requirement = str(payload.get("requirement") or "").strip()
         if not requirement:
             raise ValueError("requirement must be a non-empty string")
@@ -411,8 +551,8 @@ class WitnessUIState:
         if critique_mode not in ("concrete", "symbolic", "hybrid"):
             raise ValueError(f"Unsupported critique_mode: {critique_mode!r}")
         max_rounds = int(payload.get("max_rounds") or DEFAULT_MAX_ROUNDS)
-        if not (1 <= max_rounds <= 6):
-            raise ValueError("max_rounds must be between 1 and 6")
+        if not (1 <= max_rounds <= 10):
+            raise ValueError("max_rounds must be between 1 and 10")
         two_step = bool(payload.get("two_step", False))
         export_tests = bool(payload.get("export_tests", True))
         raw_targets = payload.get("build_targets")
@@ -421,68 +561,352 @@ class WitnessUIState:
         else:
             build_targets = [str(t) for t in raw_targets if str(t) in SUPPORTED_TARGETS]
         provider = payload.get("provider") or None
+        label = str(payload.get("label") or "").strip() or None
+        auto_prove = bool(payload.get("auto_prove", not bool(payload.get("lock_only", False))))
+        batch_id = payload.get("batch_id") or None
 
-        session = InterviewSession(
-            id=uuid.uuid4().hex[:12],
-            requirement=requirement,
+        if self._converge_fn is not None:
+            session = InterviewSession(
+                id=uuid.uuid4().hex[:12],
+                requirement=requirement,
+                critique_mode=critique_mode,
+                max_rounds=max_rounds,
+                two_step=two_step,
+                export_tests=export_tests,
+                build_targets=build_targets,
+                provider=provider,
+            )
+            with self._lock:
+                self._sessions[session.id] = session
+
+            worker = threading.Thread(target=self._run_interview_worker, args=(session,), daemon=True)
+            worker.start()
+            return session
+
+        session_rec = create_durable_session(
+            self.store,
+            requirement,
+            batch_id=batch_id,
+            label=label,
             critique_mode=critique_mode,
             max_rounds=max_rounds,
             two_step=two_step,
             export_tests=export_tests,
             build_targets=build_targets,
+            auto_prove=auto_prove,
             provider=provider,
         )
+        self._worker_pool.wake()
+        return session_rec
+
+    def submit_ambiguities(
+        self,
+        session_id: str,
+        answers: dict[str, str],
+        *,
+        actor: str | None = None,
+    ) -> InterviewSession | SessionRecord:
         with self._lock:
-            self._sessions[session.id] = session
+            legacy = self._sessions.get(session_id)
+        if legacy is not None:
+            with legacy._lock:
+                if legacy.status != "awaiting_ambiguities":
+                    raise ValueError(f"Session is not awaiting ambiguity answers (status={legacy.status})")
+                legacy._submitted_ambiguities = {str(k): str(v) for k, v in answers.items()}
+                legacy.pending_ambiguities = []
+                legacy.status = "running"
+                legacy.stage_message = "Clarifications received — synthesizing formal contract..."
+                legacy._ambiguity_event.set()
+            return legacy
 
-        worker = threading.Thread(target=self._run_interview_worker, args=(session,), daemon=True)
-        worker.start()
-        return session
+        respondent = default_respondent(actor, repo_root=self.repo_root)
+        updated = record_durable_ambiguities(
+            self.store,
+            session_id,
+            answers,
+            respondent=respondent,
+            surface="ui",
+        )
+        self._worker_pool.wake()
+        return updated
 
-    def submit_ambiguities(self, session_id: str, answers: dict[str, str]) -> InterviewSession:
-        session = self.get_session(session_id)
-        if session is None:
-            raise KeyError(f"Unknown session: {session_id}")
-        with session._lock:
-            if session.status != "awaiting_ambiguities":
-                raise ValueError(f"Session is not awaiting ambiguity answers (status={session.status})")
-            session._submitted_ambiguities = {str(k): str(v) for k, v in answers.items()}
-            session.pending_ambiguities = []
-            session.status = "running"
-            session.stage_message = "Clarifications received — synthesizing formal contract..."
-            session._ambiguity_event.set()
-        return session
+    def submit_decisions(
+        self,
+        session_id: str,
+        decisions_payload: list[dict[str, Any]],
+        *,
+        allow_partial: bool = False,
+        actor: str | None = None,
+    ) -> InterviewSession | SessionRecord:
+        with self._lock:
+            legacy = self._sessions.get(session_id)
+        if legacy is not None:
+            with legacy._lock:
+                if legacy.status != "awaiting_confirmation":
+                    raise ValueError(f"Session is not awaiting confirmation (status={legacy.status})")
+                expected = len(legacy.pending_findings)
+                if len(decisions_payload) != expected:
+                    raise ValueError(f"Expected {expected} decision(s), got {len(decisions_payload)}")
+                legacy._submitted_decisions = decisions_payload
+                legacy.pending_findings = []
+                legacy.status = "running"
+                legacy.stage_message = "Decisions received — processing round..."
+                legacy._decision_event.set()
+            return legacy
 
-    def submit_decisions(self, session_id: str, decisions_payload: list[dict[str, Any]]) -> InterviewSession:
-        session = self.get_session(session_id)
-        if session is None:
-            raise KeyError(f"Unknown session: {session_id}")
-        with session._lock:
-            if session.status != "awaiting_confirmation":
-                raise ValueError(f"Session is not awaiting confirmation (status={session.status})")
-            expected = len(session.pending_findings)
-            if len(decisions_payload) != expected:
-                raise ValueError(f"Expected {expected} decision(s), got {len(decisions_payload)}")
-            session._submitted_decisions = decisions_payload
-            session.pending_findings = []
-            session.status = "running"
-            session.stage_message = "Decisions received — processing round..."
-            session._decision_event.set()
-        return session
+        respondent = default_respondent(actor, repo_root=self.repo_root)
+        updated = record_durable_decisions(
+            self.store,
+            session_id,
+            decisions_payload,
+            respondent=respondent,
+            surface="ui",
+            allow_partial=allow_partial,
+        )
+        if updated.status == STATUS_QUEUED or (updated.status == STATUS_LOCKED and updated.auto_prove):
+            self._worker_pool.wake()
+        return updated
 
-    def cancel_session(self, session_id: str) -> InterviewSession:
-        session = self.get_session(session_id)
-        if session is None:
-            raise KeyError(f"Unknown session: {session_id}")
-        with session._lock:
-            session._cancelled = True
-            session.status = "cancelled"
-            session.pending_ambiguities = []
-            session.pending_findings = []
-            session.stage_message = "Session cancelled by user."
-            session._ambiguity_event.set()
-            session._decision_event.set()
-        return session
+    def ratify_session(
+        self,
+        session_id: str,
+        *,
+        approve: bool,
+        note: str | None = None,
+        actor: str | None = None,
+    ) -> SessionRecord:
+        respondent = default_respondent(actor, repo_root=self.repo_root)
+        updated = ratify_durable_session(
+            self.store,
+            session_id,
+            approve=approve,
+            note=note,
+            respondent=respondent,
+            surface="ui",
+        )
+        if updated.status == STATUS_QUEUED or (updated.status == STATUS_LOCKED and updated.auto_prove):
+            self._worker_pool.wake()
+        return updated
+
+    def resolve_session_conflicts(
+        self,
+        session_id: str,
+        resolutions: list[dict[str, Any]],
+        *,
+        actor: str | None = None,
+    ) -> SessionRecord:
+        respondent = default_respondent(actor, repo_root=self.repo_root)
+        updated = resolve_durable_conflicts(
+            self.store,
+            session_id,
+            resolutions,
+            arbiter=respondent,
+            surface="ui",
+        )
+        if updated.status == STATUS_QUEUED or (updated.status == STATUS_LOCKED and updated.auto_prove):
+            self._worker_pool.wake()
+        return updated
+
+    def cancel_session(self, session_id: str) -> InterviewSession | SessionRecord:
+        with self._lock:
+            legacy = self._sessions.get(session_id)
+        if legacy is not None:
+            with legacy._lock:
+                legacy._cancelled = True
+                legacy.status = "cancelled"
+                legacy.pending_ambiguities = []
+                legacy.pending_findings = []
+                legacy.stage_message = "Session cancelled by user."
+                legacy._ambiguity_event.set()
+                legacy._decision_event.set()
+            return legacy
+        return cancel_durable_session(self.store, session_id)
+
+    def retry_session(self, session_id: str) -> SessionRecord:
+        updated = retry_durable_session(self.store, session_id)
+        self._worker_pool.wake()
+        return updated
+
+    def _session_pending_count_for_actor(self, sess: SessionRecord, actor_id: str | None) -> int | None:
+        """Return actionable item count for `actor_id`, or None if actor has no actionable role."""
+        if not actor_id:
+            return sess.summary()["pending_count"]
+        if sess.status == STATUS_CONFLICT_RESOLUTION:
+            if not can_resolve_conflict(sess.policy, actor_id):
+                return None
+            return sum(1 for c in sess.snapshot(actor_id=actor_id).get("conflicts") or [])
+        if sess.status == STATUS_AWAITING_CONFIRMATION:
+            assigned = [
+                f
+                for f in sess.pending_findings
+                if is_finding_assigned_to(sess.policy, str(f.get("category") or ""), actor_id)
+            ]
+            return len(assigned) if assigned else None
+        return sess.summary()["pending_count"]
+
+    def get_inbox_snapshot(
+        self,
+        *,
+        batch_id: str | None = None,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        items = []
+        clean_actor = actor.strip() if actor and actor.strip() else None
+        for s in self.store.inbox_sessions(batch_id=batch_id):
+            count_for_actor = self._session_pending_count_for_actor(s, clean_actor)
+            if count_for_actor is None:
+                continue
+            d = s.summary()
+            d["pending_count"] = count_for_actor
+            d["contract_summary"] = s.contract_summary
+            items.append(d)
+        return {"items": items, "count": len(items)}
+
+    def get_scoped_inbox_snapshot(self, rtok: ReviewToken) -> dict[str, Any]:
+        items = []
+        actor_id = rtok.respondent.id
+        for s in self.store.inbox_sessions(batch_id=rtok.batch_id):
+            if not token_allows_session(rtok, s):
+                continue
+            if s.status == STATUS_CONFLICT_RESOLUTION and not rtok.can_resolve_conflicts:
+                continue
+            count_for_actor = self._session_pending_count_for_actor(s, actor_id)
+            if count_for_actor is None or (s.status == STATUS_AWAITING_CONFIRMATION and count_for_actor == 0):
+                continue
+            d = s.summary()
+            d["pending_count"] = count_for_actor
+            d["contract_summary"] = s.contract_summary
+            items.append(d)
+        return {"items": items, "count": len(items)}
+
+    def import_packet_action(
+        self,
+        packet: dict[str, Any],
+        *,
+        actor: str | None = None,
+    ) -> dict[str, Any]:
+        report = import_review_packet(self.store, packet, actor_override=actor)
+        if pick_next_work_items(self.store):
+            self._worker_pool.wake()
+        return report.to_dict()
+
+    def list_batches_snapshot(self) -> dict[str, Any]:
+        batches = [summarize_batch(self.store, b) for b in self.store.list_batches()]
+        inbox = self.get_inbox_snapshot()
+        return {
+            "batches": batches,
+            "inbox_count": inbox["count"],
+        }
+
+    def get_batch_snapshot(self, batch_id_or_name: str) -> dict[str, Any]:
+        batch = self.store.load_batch(batch_id_or_name)
+        if batch is None:
+            raise KeyError(f"Unknown batch: {batch_id_or_name}")
+        return summarize_batch(self.store, batch)
+
+    def create_batch_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        name = str(payload.get("name") or "ui-batch").strip()
+        raw_items = payload.get("items")
+        raw_reqs = payload.get("requirements")
+        items: list[Any] = []
+        if isinstance(raw_items, list) and raw_items:
+            items = list(raw_items)
+        elif isinstance(raw_reqs, list) and raw_reqs:
+            items = [str(r).strip() for r in raw_reqs if str(r).strip()]
+        if not items:
+            raise ValueError("Provide non-empty `items` or `requirements` to create a batch.")
+
+        defaults = dict(payload.get("defaults") or {})
+        for key in (
+            "critique_mode",
+            "max_rounds",
+            "two_step",
+            "export_tests",
+            "build_targets",
+            "auto_prove",
+            "lock_only",
+            "provider",
+            "quorum",
+            "arbiter",
+            "respondents",
+            "category_routing",
+        ):
+            if key in payload and key not in defaults:
+                defaults[key] = payload[key]
+        if "build_targets" in defaults and isinstance(defaults["build_targets"], list):
+            defaults["build_targets"] = [
+                str(t) for t in defaults["build_targets"] if str(t) in SUPPORTED_TARGETS
+            ]
+
+        batch, _ = create_batch(
+            self.store,
+            name,
+            items,
+            defaults=defaults,
+            source=str(payload.get("source") or "ui"),
+            triage_path=payload.get("triage_path"),
+        )
+        if payload.get("start_immediately", True):
+            self._worker_pool.wake()
+        return summarize_batch(self.store, batch)
+
+    def run_batch_action(
+        self,
+        batch_id_or_name: str | None = None,
+        *,
+        prove_only: bool = False,
+    ) -> dict[str, Any]:
+        bid: str | None = None
+        if batch_id_or_name is not None:
+            batch = self.store.load_batch(batch_id_or_name)
+            if batch is None:
+                raise KeyError(f"Unknown batch: {batch_id_or_name}")
+            bid = batch.id
+        self._worker_pool.wake(prove_only=prove_only, batch_id=bid)
+        return self.get_batch_snapshot(bid) if bid else self.list_batches_snapshot()
+
+    def run_triage_action(self, requirement: str, *, provider: str | None = None) -> dict[str, Any]:
+        clean = str(requirement or "").strip()
+        if not clean:
+            raise ValueError("requirement must be a non-empty string")
+        res = self._triage_fn(clean, provider=provider)
+        return triage_result_to_dict(res)
+
+    def list_waves_snapshot(self) -> dict[str, Any]:
+        waves = [w.to_dict() for w in self.store.list_waves()]
+        return {"waves": waves, "count": len(waves)}
+
+    def submit_wave_action(self, payload: dict[str, Any]) -> dict[str, Any]:
+        wave = submit_batch_wave(
+            self.store,
+            stage=str(payload.get("stage") or "auto"),
+            batch_id=payload.get("batch_id") or None,
+            provider=payload.get("provider") or None,
+            model=payload.get("model") or None,
+            backend_impl=self._batch_backend,
+        )
+        return wave.to_dict()
+
+    def collect_wave_action(self, wave_id: str | None = None) -> dict[str, Any]:
+        if wave_id:
+            return collect_batch_wave(
+                self.store,
+                wave_id,
+                backend_impl=self._batch_backend,
+                build_fn=self._build_fn,
+                testgen_fn=self._testgen_fn,
+            )
+        reports = collect_all_active_waves(
+            self.store,
+            backend_impl=self._batch_backend,
+            build_fn=self._build_fn,
+            testgen_fn=self._testgen_fn,
+        )
+        return {"collected": reports, "count": len(reports)}
+
+    def cancel_wave_action(self, wave_id: str) -> dict[str, Any]:
+        wave = cancel_batch_wave(self.store, wave_id, backend_impl=self._batch_backend)
+        return wave.to_dict()
 
     def _run_interview_worker(self, session: InterviewSession) -> None:
         try:
@@ -613,6 +1037,7 @@ class WitnessUIState:
                     rejection_note=first_note,
                 )
 
+            assert self._converge_fn is not None
             conv = self._converge_fn(
                 session.requirement,
                 max_rounds=session.max_rounds,
@@ -645,7 +1070,8 @@ class WitnessUIState:
             lock_path = write_locked_spec(locked, specs_dir=self.repo_root / "specs")
 
             session.add_event("Synthesizing and mathematically proving implementation in Dafny...")
-            impl_res = self._implement_fn(spec, provider=session.provider)
+            run_implement = self._implement_fn or implement_and_verify
+            impl_res = run_implement(spec, provider=session.provider)
             if not impl_res.success:
                 err = impl_res.last_error or f"Could not prove implementation after {impl_res.attempts} attempt(s)."
                 with session._lock:
@@ -668,15 +1094,17 @@ class WitnessUIState:
             if session.export_tests:
                 session.add_event("Generating Dafny boundary tests...")
                 tg_out = dfy_path.with_name(f"{dfy_path.stem}_tests.dfy")
-                tg = self._testgen_fn(dfy_path, method_name=spec.method_name, out_path=tg_out)
+                run_testgen = self._testgen_fn or generate_boundary_tests
+                tg = run_testgen(dfy_path, method_name=spec.method_name, out_path=tg_out)
                 if getattr(tg, "success", False):
                     test_path = tg.out_path
                     session.add_event(f"Exported boundary tests -> {_rel_display(test_path, self.repo_root)}", kind="success")
 
             exports_payload: list[dict[str, Any]] = []
+            run_build = self._build_fn or build_verified
             for target in session.build_targets:
                 session.add_event(f"Compiling verified {target.upper()} library artifact...")
-                b_res = self._build_fn(
+                b_res = run_build(
                     dfy_path,
                     target=target,
                     out_dir=self.repo_root / "dist" / "verified",
@@ -731,12 +1159,20 @@ def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> ty
             if os.environ.get("WITNESS_UI_DEBUG"):
                 super().log_message(format, *args)
 
-        def _send_json(self, status: int, payload: Any) -> None:
+        def _send_json(
+            self,
+            status: int,
+            payload: Any,
+            *,
+            cookies: list[str] | None = None,
+        ) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            for cval in cookies or []:
+                self.send_header("Set-Cookie", cval)
             self.end_headers()
             self.wfile.write(body)
 
@@ -848,6 +1284,57 @@ def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> ty
                     return False
             return True
 
+        def _extract_review_token(self, parsed: urllib.parse.ParseResult) -> str | None:
+            hdr = self.headers.get("X-Witness-Review-Token")
+            if hdr and hdr.strip():
+                return hdr.strip()
+            qs = urllib.parse.parse_qs(parsed.query)
+            qrev = (qs.get("review_token") or [""])[0].strip()
+            if qrev:
+                return qrev
+            qtok = (qs.get("token") or [""])[0].strip()
+            if qtok and (parsed.path.startswith("/review") or qtok.startswith("wt_")):
+                return qtok
+            cookie_hdr = self.headers.get("Cookie")
+            if cookie_hdr:
+                jar = SimpleCookie()
+                try:
+                    jar.load(cookie_hdr)
+                except Exception:
+                    return None
+                if "witness_review_token" in jar:
+                    ctok = (jar["witness_review_token"].value or "").strip()
+                    if ctok:
+                        return ctok
+            return None
+
+        def _review_context_payload(self, rtok: ReviewToken) -> dict[str, Any]:
+            return {
+                "scoped": True,
+                "respondent": rtok.respondent.to_dict(),
+                "can_resolve_conflicts": rtok.can_resolve_conflicts,
+                "batch_id": rtok.batch_id,
+                "session_ids": list(rtok.session_ids),
+                "expires_at": rtok.expires_at,
+                "last_seen_at": rtok.last_seen_at,
+                "usage_count": rtok.usage_count,
+                "blind_votes": rtok.blind_votes,
+                "label": rtok.label,
+                "reject_reasons": REJECT_REASONS,
+                "defer_reasons": DEFER_REASONS,
+                "inbox": state.get_scoped_inbox_snapshot(rtok),
+            }
+
+        def _require_scoped_token(self, parsed: urllib.parse.ParseResult) -> tuple[bool, ReviewToken | None]:
+            raw_tok = self._extract_review_token(parsed)
+            if raw_tok is None:
+                return False, None
+            rtok = resolve_review_token(state.store, raw_tok)
+            if rtok is None:
+                self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "Invalid, expired, or revoked review token"})
+                return True, None
+            return True, rtok
+
         def do_GET(self) -> None:  # noqa: N802
             if not self._check_request_origin_and_host(require_json_ct=False):
                 return
@@ -855,15 +1342,25 @@ def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> ty
             path = parsed.path
 
             if path in ("/", "/index.html"):
+                qs = urllib.parse.parse_qs(parsed.query)
+                legacy_rev = (qs.get("review_token") or [""])[0].strip()
+                qtok = (qs.get("token") or [""])[0].strip()
+                if legacy_rev or (qtok and qtok.startswith("wt_")):
+                    redir_tok = legacy_rev or qtok
+                    self.send_response(HTTPStatus.FOUND)
+                    self.send_header("Location", f"/review?token={urllib.parse.quote(redir_tok, safe='')}")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    return
                 extra: list[tuple[str, str]] | None = None
-                if owner_token:
-                    qs = urllib.parse.parse_qs(parsed.query)
-                    qtok = (qs.get("token") or [""])[0].strip()
-                    if qtok and hmac.compare_digest(qtok, owner_token):
-                        extra = [
-                            ("Set-Cookie", f"witness_owner_token={owner_token}; HttpOnly; SameSite=Strict; Path=/"),
-                        ]
+                if owner_token and qtok and hmac.compare_digest(qtok, owner_token):
+                    extra = [
+                        ("Set-Cookie", f"witness_owner_token={owner_token}; HttpOnly; SameSite=Strict; Path=/"),
+                    ]
                 self._send_static("index.html", extra_headers=extra)
+                return
+            if path in ("/review", "/review/", "/review.html"):
+                self._send_static("review.html")
                 return
             if path.startswith("/static/"):
                 self._send_static(path[len("/static/") :])
@@ -879,7 +1376,73 @@ def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> ty
                     },
                 )
                 return
+
+            has_tok, rtok = self._require_scoped_token(parsed)
+            if has_tok:
+                if rtok is None:
+                    return
+                if path == "/api/review/context":
+                    self._send_json(HTTPStatus.OK, self._review_context_payload(rtok))
+                    return
+                if path == "/api/inbox":
+                    self._send_json(HTTPStatus.OK, state.get_scoped_inbox_snapshot(rtok))
+                    return
+                if path.startswith("/api/sessions/"):
+                    sid = path[len("/api/sessions/") :].strip("/")
+                    sess = state.get_session(sid)
+                    if not isinstance(sess, SessionRecord):
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown session: {sid}"})
+                        return
+                    if not token_allows_session(rtok, sess):
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "Session outside scoped review link"})
+                        return
+                    self._send_json(HTTPStatus.OK, scope_session_snapshot_for_token(sess, rtok))
+                    return
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Admin endpoint not accessible with a scoped review link"},
+                )
+                return
+
             if path.startswith("/api/") and not self._check_owner_token():
+                return
+
+            if path == "/api/review/context":
+                actor = default_respondent(repo_root=state.repo_root)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"scoped": False, "actor": actor.id},
+                )
+                return
+            if path == "/api/review/tokens":
+                tokens = [{**t.to_dict(), "expired": is_token_expired(t)} for t in list_review_tokens(state.store)]
+                self._send_json(HTTPStatus.OK, {"tokens": tokens})
+                return
+            if path == "/api/review/export":
+                qs = urllib.parse.parse_qs(parsed.query)
+                target = (qs.get("target") or [None])[0]
+                for_actor = (qs.get("for") or [None])[0]
+                fmt = (qs.get("format") or ["json"])[0].strip().lower()
+                try:
+                    if fmt == "html":
+                        _pkt, html_text = export_review_html(state.store, target=target, respondent_id=for_actor)
+                        body_bytes = html_text.encode("utf-8")
+                        actor_suffix = f"-{re.sub(r'[^a-zA-Z0-9_-]', '_', for_actor)}" if for_actor else ""
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header(
+                            "Content-Disposition",
+                            f'attachment; filename="witness-review-deck{actor_suffix}.html"',
+                        )
+                        self.send_header("Content-Length", str(len(body_bytes)))
+                        self.end_headers()
+                        self.wfile.write(body_bytes)
+                        return
+                    pkt = export_review_packet(state.store, target=target, respondent_id=for_actor)
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, pkt)
                 return
             if path == "/api/repo":
                 self._send_json(HTTPStatus.OK, state.get_repo_snapshot())
@@ -902,11 +1465,35 @@ def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> ty
                 return
             if path.startswith("/api/sessions/"):
                 sid = path[len("/api/sessions/") :].strip("/")
+                qs = urllib.parse.parse_qs(parsed.query)
+                actor_id = (qs.get("actor") or [None])[0]
                 sess = state.get_session(sid)
                 if sess is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown session: {sid}"})
                     return
-                self._send_json(HTTPStatus.OK, sess.snapshot())
+                if isinstance(sess, SessionRecord):
+                    self._send_json(HTTPStatus.OK, sess.snapshot(actor_id=actor_id))
+                else:
+                    self._send_json(HTTPStatus.OK, sess.snapshot())
+                return
+            if path == "/api/inbox":
+                qs = urllib.parse.parse_qs(parsed.query)
+                batch_id = (qs.get("batch_id") or [None])[0]
+                actor = (qs.get("actor") or [None])[0]
+                self._send_json(HTTPStatus.OK, state.get_inbox_snapshot(batch_id=batch_id, actor=actor))
+                return
+            if path == "/api/batches":
+                self._send_json(HTTPStatus.OK, state.list_batches_snapshot())
+                return
+            if path == "/api/waves":
+                self._send_json(HTTPStatus.OK, state.list_waves_snapshot())
+                return
+            if path.startswith("/api/batches/"):
+                bid = path[len("/api/batches/") :].strip("/")
+                try:
+                    self._send_json(HTTPStatus.OK, state.get_batch_snapshot(bid))
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
@@ -914,15 +1501,245 @@ def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> ty
         def do_POST(self) -> None:  # noqa: N802
             if not self._check_request_origin_and_host(require_json_ct=True):
                 return
-            if not self._check_owner_token():
-                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+
+            if path == "/api/review/session":
+                try:
+                    body = self._read_json_body()
+                except (json.JSONDecodeError, ValueError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                raw_tok = (
+                    str(body.get("token") or "").strip()
+                    or str(self.headers.get("X-Witness-Review-Token") or "").strip()
+                )
+                rtok = resolve_review_token(state.store, raw_tok, touch=True)
+                if rtok is None:
+                    self._send_json(
+                        HTTPStatus.UNAUTHORIZED,
+                        {"error": "Invalid, expired, or revoked review token"},
+                    )
+                    return
+                cookie_val = f"witness_review_token={rtok.token}; HttpOnly; SameSite=Lax; Path=/"
+                self._send_json(
+                    HTTPStatus.OK,
+                    self._review_context_payload(rtok),
+                    cookies=[cookie_val],
+                )
+                return
+
+            if path == "/api/review/logout":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"ok": True},
+                    cookies=["witness_review_token=; Max-Age=0; HttpOnly; SameSite=Lax; Path=/"],
+                )
+                return
+
+            has_tok, rtok = self._require_scoped_token(parsed)
+            if has_tok and rtok is None:
+                return
+            if not has_tok and not self._check_owner_token():
+                return
+
             try:
                 body = self._read_json_body()
             except (json.JSONDecodeError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
+
+            if has_tok and rtok is not None:
+                if path.startswith("/api/sessions/"):
+                    parts = [p for p in path[len("/api/sessions/") :].split("/") if p]
+                    if len(parts) == 2:
+                        sid, action = parts
+                        raw_sess = state.get_session(sid)
+                        if not isinstance(raw_sess, SessionRecord):
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown session: {sid}"})
+                            return
+                        if not token_allows_session(rtok, raw_sess):
+                            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Session outside scoped review link"})
+                            return
+                        forced_actor = rtok.respondent.id
+                        try:
+                            if action == "decisions":
+                                decisions = body.get("decisions")
+                                if not isinstance(decisions, list):
+                                    raise ValueError("decisions must be a list")
+                                updated = state.submit_decisions(
+                                    sid,
+                                    decisions,
+                                    allow_partial=bool(body.get("allow_partial", False)),
+                                    actor=forced_actor,
+                                )
+                                assert isinstance(updated, SessionRecord)
+                                self._send_json(HTTPStatus.OK, scope_session_snapshot_for_token(updated, rtok))
+                                return
+                            if action == "ambiguities":
+                                answers = body.get("answers")
+                                if not isinstance(answers, dict):
+                                    raise ValueError("answers must be an object")
+                                updated = state.submit_ambiguities(sid, answers, actor=forced_actor)
+                                assert isinstance(updated, SessionRecord)
+                                self._send_json(HTTPStatus.OK, scope_session_snapshot_for_token(updated, rtok))
+                                return
+                            if action == "ratify":
+                                updated = state.ratify_session(
+                                    sid,
+                                    approve=bool(body.get("approve", False)),
+                                    note=str(body["note"]) if body.get("note") is not None else None,
+                                    actor=forced_actor,
+                                )
+                                self._send_json(HTTPStatus.OK, scope_session_snapshot_for_token(updated, rtok))
+                                return
+                            if action == "resolve":
+                                if not rtok.can_resolve_conflicts:
+                                    self._send_json(
+                                        HTTPStatus.FORBIDDEN,
+                                        {"error": "Scoped review link cannot resolve conflicts"},
+                                    )
+                                    return
+                                resolutions = body.get("resolutions")
+                                if not isinstance(resolutions, list):
+                                    raise ValueError("resolutions must be a list")
+                                updated = state.resolve_session_conflicts(sid, resolutions, actor=forced_actor)
+                                self._send_json(HTTPStatus.OK, scope_session_snapshot_for_token(updated, rtok))
+                                return
+                        except PermissionError as exc:
+                            self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                            return
+                        except KeyError as exc:
+                            self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                            return
+                        except ValueError as exc:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                            return
+
+                self._send_json(
+                    HTTPStatus.FORBIDDEN,
+                    {"error": "Admin endpoint not accessible with a scoped review link"},
+                )
+                return
+
+            if path == "/api/review/tokens":
+                raw_resp = body.get("respondent") or body.get("actor")
+                if not raw_resp:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing respondent or actor"})
+                    return
+                try:
+                    resp = parse_respondent_spec(raw_resp)
+                    if body.get("role"):
+                        resp = Respondent(
+                            id=resp.id,
+                            role=str(body["role"]).strip(),
+                            display_name=resp.display_name or resp.id,
+                            categories=list(resp.categories),
+                        )
+                    if body.get("categories"):
+                        cats = body["categories"]
+                        cat_list = (
+                            [c.strip() for c in cats.split(",") if c.strip()]
+                            if isinstance(cats, str)
+                            else [str(c) for c in cats]
+                        )
+                        resp = Respondent(
+                            id=resp.id,
+                            role=resp.role,
+                            display_name=resp.display_name or resp.id,
+                            categories=cat_list,
+                        )
+                    sids = body.get("session_ids") or ([body["session_id"]] if body.get("session_id") else [])
+                    raw_exp = body.get("expires_days", 7.0)
+                    expires_days = float(raw_exp) if raw_exp not in (None, "", 0, "0") else None
+                    blind_votes = bool(body.get("blind_votes", True))
+                    tok_label = str(body["label"]).strip() if body.get("label") else None
+                    created = create_review_token(
+                        state.store,
+                        resp,
+                        batch_id=body.get("batch_id") or None,
+                        session_ids=[str(s) for s in sids if s],
+                        can_resolve_conflicts=bool(body.get("can_resolve_conflicts", False)),
+                        expires_days=expires_days,
+                        blind_votes=blind_votes,
+                        label=tok_label,
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                host_hdr = self.headers.get("Host")
+                if host_hdr and ":" in host_hdr:
+                    h_name, h_port = host_hdr.rsplit(":", 1)
+                    try:
+                        url = format_review_url(created.token, host=h_name, port=int(h_port))
+                    except ValueError:
+                        url = format_review_url(created.token)
+                elif host_hdr:
+                    url = f"http://{host_hdr}/review?token={created.token}"
+                else:
+                    url = format_review_url(created.token)
+                self._send_json(HTTPStatus.CREATED, {**created.to_dict(), "url": url})
+                return
+
+            if path.startswith("/api/review/tokens/"):
+                parts = [p for p in path[len("/api/review/tokens/") :].split("/") if p]
+                if len(parts) == 2 and parts[1] == "revoke":
+                    ok = revoke_review_token(state.store, parts[0])
+                    if not ok:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown review token: {parts[0]}"})
+                        return
+                    self._send_json(HTTPStatus.OK, {"revoked": True, "token": parts[0]})
+                    return
+
+            if path == "/api/review/import":
+                pkt = body.get("packet") if isinstance(body.get("packet"), dict) else body
+                actor = body.get("actor")
+                try:
+                    res = state.import_packet_action(pkt, actor=str(actor) if actor else None)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/waves/submit":
+                try:
+                    w = state.submit_wave_action(body)
+                except KeyError as exc:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                    return
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.CREATED, w)
+                return
+
+            if path == "/api/waves/collect":
+                try:
+                    res = state.collect_wave_action(None)
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path.startswith("/api/waves/"):
+                parts = [p for p in path[len("/api/waves/") :].split("/") if p]
+                if len(parts) == 2:
+                    wid, action = parts
+                    try:
+                        if action == "collect":
+                            self._send_json(HTTPStatus.OK, state.collect_wave_action(wid))
+                            return
+                        if action == "cancel":
+                            self._send_json(HTTPStatus.OK, state.cancel_wave_action(wid))
+                            return
+                    except KeyError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                        return
+                    except (ValueError, RuntimeError) as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
 
             if path == "/api/repo/verify":
                 self._send_json(HTTPStatus.OK, state.run_repo_verify())
@@ -949,6 +1766,46 @@ def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> ty
                 self._send_json(status, res)
                 return
 
+            if path == "/api/triage":
+                req = str(body.get("requirement") or "").strip()
+                if not req:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing requirement"})
+                    return
+                try:
+                    triage_res = state.run_triage_action(req, provider=body.get("provider"))
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, triage_res)
+                return
+
+            if path == "/api/batches":
+                try:
+                    batch_snap = state.create_batch_action(body)
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.CREATED, batch_snap)
+                return
+
+            if path == "/api/batches/run":
+                prove_only = bool(body.get("prove_only", False))
+                self._send_json(HTTPStatus.OK, state.run_batch_action(prove_only=prove_only))
+                return
+
+            if path.startswith("/api/batches/"):
+                parts = [p for p in path[len("/api/batches/") :].split("/") if p]
+                if len(parts) == 2 and parts[1] == "run":
+                    try:
+                        snap = state.run_batch_action(
+                            parts[0], prove_only=bool(body.get("prove_only", False))
+                        )
+                    except KeyError as exc:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, snap)
+                    return
+
             if path == "/api/sessions":
                 try:
                     sess = state.start_session(body)
@@ -962,25 +1819,71 @@ def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> ty
                 parts = [p for p in path[len("/api/sessions/") :].split("/") if p]
                 if len(parts) == 2:
                     sid, action = parts
+                    actor = body.get("actor")
                     try:
                         if action == "decisions":
                             decisions = body.get("decisions")
                             if not isinstance(decisions, list):
                                 raise ValueError("decisions must be a list")
-                            sess = state.submit_decisions(sid, decisions)
-                            self._send_json(HTTPStatus.OK, sess.snapshot())
+                            allow_partial = bool(body.get("allow_partial", False))
+                            sess = state.submit_decisions(
+                                sid,
+                                decisions,
+                                allow_partial=allow_partial,
+                                actor=str(actor) if actor else None,
+                            )
+                            self._send_json(
+                                HTTPStatus.OK,
+                                sess.snapshot(actor_id=str(actor)) if isinstance(sess, SessionRecord) and actor else sess.snapshot(),
+                            )
                             return
                         if action == "ambiguities":
                             answers = body.get("answers")
                             if not isinstance(answers, dict):
                                 raise ValueError("answers must be an object")
-                            sess = state.submit_ambiguities(sid, answers)
+                            sess = state.submit_ambiguities(
+                                sid,
+                                answers,
+                                actor=str(actor) if actor else None,
+                            )
+                            self._send_json(HTTPStatus.OK, sess.snapshot())
+                            return
+                        if action == "ratify":
+                            approve = bool(body.get("approve", False))
+                            note = body.get("note")
+                            sess = state.ratify_session(
+                                sid,
+                                approve=approve,
+                                note=str(note) if note is not None else None,
+                                actor=str(actor) if actor else None,
+                            )
+                            self._send_json(HTTPStatus.OK, sess.snapshot())
+                            return
+                        if action == "resolve":
+                            resolutions = body.get("resolutions")
+                            if not isinstance(resolutions, list):
+                                raise ValueError("resolutions must be a list")
+                            sess = state.resolve_session_conflicts(
+                                sid,
+                                resolutions,
+                                actor=str(actor) if actor else None,
+                            )
+                            self._send_json(
+                                HTTPStatus.OK,
+                                sess.snapshot(actor_id=str(actor)) if actor else sess.snapshot(),
+                            )
+                            return
+                        if action == "retry":
+                            sess = state.retry_session(sid)
                             self._send_json(HTTPStatus.OK, sess.snapshot())
                             return
                         if action == "cancel":
                             sess = state.cancel_session(sid)
                             self._send_json(HTTPStatus.OK, sess.snapshot())
                             return
+                    except PermissionError as exc:
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                        return
                     except KeyError as exc:
                         self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
                         return
@@ -1018,7 +1921,7 @@ def serve_ui(
 ) -> int:
     load_env()
     owner_token = None if os.environ.get("WITNESS_UI_NO_AUTH") == "1" else secrets.token_urlsafe(24)
-    server, _ = create_server(
+    server, ui_state = create_server(
         repo_root,
         host=host,
         port=port,
@@ -1038,5 +1941,6 @@ def serve_ui(
     except KeyboardInterrupt:
         print("\nStopping Witness UI...")
     finally:
+        ui_state.shutdown()
         server.server_close()
     return 0

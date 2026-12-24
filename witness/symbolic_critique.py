@@ -416,18 +416,19 @@ def execute_symbolic_attack(
     )
 
 
-def propose_symbolic_attacks(
+def build_symbolic_critique_request(
     draft_spec: DraftSpec,
     requirement: str,
     *,
     model: str | None = None,
-    client: Any = None,
     provider: str | None = None,
     thinking_budget: int | None = None,
     cached_content: str | None = None,
     prior_decisions_summary: str | None = None,
-) -> list[SymbolicAttack]:
-    """Call Stage [2]'s critic model to synthesize symbolic Dafny attack predicates."""
+    load_dotenv: bool = True,
+    auto_detect_key: bool = True,
+) -> StructuredRequest:
+    """Build the Stage [2] symbolic critique `StructuredRequest`."""
     config = resolve_stage_config(
         2,
         model=model,
@@ -435,8 +436,8 @@ def propose_symbolic_attacks(
         default_model=DEFAULT_MODEL,
         thinking_budget=thinking_budget,
         cached_content=cached_content,
-        load_dotenv=(client is None),
-        auto_detect_key=(client is None),
+        load_dotenv=load_dotenv,
+        auto_detect_key=auto_detect_key,
     )
 
     sections = [
@@ -452,7 +453,7 @@ def propose_symbolic_attacks(
         )
 
     fn = SYMBOLIC_CRITIQUE_TOOL["function"]
-    request = StructuredRequest(
+    return StructuredRequest(
         system_prompt=SYMBOLIC_CRITIQUE_PROMPT,
         user_content="\n\n".join(sections),
         tool_name=fn["name"],
@@ -464,7 +465,10 @@ def propose_symbolic_attacks(
         thinking_budget=config.thinking_budget,
         cached_content=config.cached_content,
     )
-    data = call_structured(request, client=client, sleep_fn=time.sleep)
+
+
+def attacks_from_data(data: dict[str, Any]) -> list[SymbolicAttack]:
+    """Parse structured symbolic critique JSON output into `SymbolicAttack` instances."""
     return [
         SymbolicAttack(
             category=a["category"],
@@ -475,6 +479,33 @@ def propose_symbolic_attacks(
         )
         for a in data.get("attacks", [])
     ]
+
+
+def propose_symbolic_attacks(
+    draft_spec: DraftSpec,
+    requirement: str,
+    *,
+    model: str | None = None,
+    client: Any = None,
+    provider: str | None = None,
+    thinking_budget: int | None = None,
+    cached_content: str | None = None,
+    prior_decisions_summary: str | None = None,
+) -> list[SymbolicAttack]:
+    """Call Stage [2]'s critic model to synthesize symbolic Dafny attack predicates."""
+    request = build_symbolic_critique_request(
+        draft_spec,
+        requirement,
+        model=model,
+        provider=provider,
+        thinking_budget=thinking_budget,
+        cached_content=cached_content,
+        prior_decisions_summary=prior_decisions_summary,
+        load_dotenv=(client is None),
+        auto_detect_key=(client is None),
+    )
+    data = call_structured(request, client=client, sleep_fn=time.sleep)
+    return attacks_from_data(data)
 
 
 def symbolic_critique_and_verify(

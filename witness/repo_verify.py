@@ -36,6 +36,7 @@ from witness.cache import (
     UNKNOWN_RETRY_BUDGET,
     CacheEntry,
     compute_hashes,
+    find_near_hit,
     load as load_cache_entry,
     store as store_cache_entry,
 )
@@ -61,6 +62,8 @@ class FunctionVerifyReport:
     change_reasons: list[str] = field(default_factory=list)
     elapsed_seconds: float = 0.0
     detail: str | None = None
+    tier1_rechecked: bool = False
+    rechecked_from_toolchain: str | None = None
 
 
 @dataclass(frozen=True)
@@ -319,13 +322,29 @@ def verify_repo(
             fn.depends_on,
         )
 
+        prev_fn = prev_state.get(fn.name)
+        near_hit = find_near_hit(cache_dir, s_h, i_h)
+        can_tier1 = reasons == ["toolchain"] and (
+            (prev_fn is not None and prev_fn.get("verdict") == "VERIFIED")
+            or near_hit is not None
+        )
+        tier1_rechecked = False
+        rechecked_from: str | None = None
+
         verify_res = run_verify(fn.impl_path)
         if verify_res.passed:
+            if can_tier1:
+                tier1_rechecked = True
+                rechecked_from = (
+                    (prev_fn.get("toolchain_hash") if isinstance(prev_fn, dict) else None)
+                    or (near_hit.toolchain_hash if near_hit is not None else None)
+                )
             entry = CacheEntry(
                 verdict="VERIFIED",
                 spec_hash=s_h,
                 impl_hash=i_h,
                 toolchain_hash=t_h,
+                rechecked_from_toolchain=rechecked_from,
             )
         elif getattr(verify_res, "timed_out", False):
             retries_used = (cached.retries_used + 1) if cached else 0
@@ -380,6 +399,8 @@ def verify_repo(
                 change_reasons=reasons,
                 elapsed_seconds=round(time.monotonic() - fn_t0, 3),
                 detail=_entry_detail(fn.name, entry),
+                tier1_rechecked=tier1_rechecked,
+                rechecked_from_toolchain=rechecked_from,
             )
         )
 

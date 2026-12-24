@@ -15,10 +15,10 @@ MVP scope: reject halts the pipeline immediately and reports why,
 rather than looping back to stage [1] for an automatic redraft -- a
 more mature, UI-driven flow can do that later, not this one.
 
-Confirmation decisions are NOT logged to disk by default
-(WITNESS_LOG_CONFIRMATIONS defaults to disabled / false) to protect
-sensitive prompts and codebase details. Set WITNESS_LOG_CONFIRMATIONS=true
-to opt in to local JSONL logging.
+Confirmation decisions default to NOT logging (`WITNESS_LOG_CONFIRMATIONS`
+defaults to `"false"`), so public runs never persist requirements or user
+decisions unless explicitly opted in (e.g., `WITNESS_LOG_CONFIRMATIONS=true`
+in dev or eval environments).
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from witness.draft import DraftSpec
 
 DEFAULT_LOG_PATH = Path(__file__).resolve().parent.parent / ".witness-logs" / "confirmations.jsonl"
 _ACCEPT_TOKENS = ("y", "yes")
+_PIN_TOKENS = ("p", "pin")
 _NOTICED_LOG_PATHS: set[Path] = set()
 
 
@@ -125,17 +126,21 @@ def render_finding(
         uniq = finding.output_unique if output_unique is None else output_unique
         if uniq is False:
             return (
-                f"Calling {spec.method_name}({call_args}) may return {finding.output} "
+                f"Current draft behavior: Calling {spec.method_name}({call_args}) may return {finding.output} "
                 f"(note: the spec also permits other outputs for this input).\n"
-                f"{finding.human_concern}\n"
-                f"Does this match your intent?"
+                f"Why flagged: {finding.human_concern}\n"
+                f"Does allowing {finding.output} for {spec.method_name}({call_args}) match your intent?"
             )
         return (
-            f"Calling {spec.method_name}({call_args}) returns {finding.output}.\n"
-            f"{finding.human_concern}\n"
-            f"Does this match your intent?"
+            f"Current draft behavior: Calling {spec.method_name}({call_args}) returns {finding.output}.\n"
+            f"Why flagged: {finding.human_concern}\n"
+            f"Does returning {finding.output} for {spec.method_name}({call_args}) match your intent?"
         )
-    return f"For {spec.method_name}({call_args}):\n{finding.human_concern}\nIs that assumption correct?"
+    return (
+        f"Current draft scope for {spec.method_name}({call_args}):\n"
+        f"Why flagged: {finding.human_concern}\n"
+        f"Is that scope assumption correct (keep it in the spec)?"
+    )
 
 
 @dataclass(frozen=True)
@@ -143,6 +148,11 @@ class Decision:
     finding: Finding
     accepted: bool
     note: str | None = None
+    decided_by: str | None = None
+    decided_at: str | None = None
+    finding_id: str | None = None
+    surface: str | None = None
+    pin: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,14 +174,20 @@ def _log_decision(spec: DraftSpec, decision: Decision, log_path: Path) -> None:
             file=sys.stderr,
         )
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    record = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
+    record: dict[str, object] = {
+        "timestamp": decision.decided_at or datetime.now(timezone.utc).isoformat(),
         "method_name": spec.method_name,
         "finding": asdict(decision.finding),
         "accepted": decision.accepted,
     }
     if decision.note:
         record["note"] = decision.note
+    if decision.decided_by is not None:
+        record["decided_by"] = decision.decided_by
+    if decision.finding_id is not None:
+        record["finding_id"] = decision.finding_id
+    if decision.surface is not None:
+        record["surface"] = decision.surface
     with open(log_path, "a") as f:
         f.write(json.dumps(record) + "\n")
 
@@ -203,17 +219,25 @@ def confirm_findings(
     """
     decisions: list[Decision] = []
     for finding in findings:
+        pin = False
         if decision_fn is not None:
             accepted, note = decision_fn(spec, finding)
         else:
             print(render_finding(spec, finding))
-            answer = ask("Accept? [y/n]: ").strip().lower()
-            accepted = answer in _ACCEPT_TOKENS
+            if finding.output:
+                answer = ask(
+                    "Keep this behavior? [y = matches intent / p = pin exact output / n = change spec]: "
+                ).strip().lower()
+                pin = answer in _PIN_TOKENS
+                accepted = (answer in _ACCEPT_TOKENS) or pin
+            else:
+                answer = ask("Keep this behavior? [y = matches intent / n = change spec]: ").strip().lower()
+                accepted = answer in _ACCEPT_TOKENS
             note = None
             if not accepted and collect_feedback:
                 raw_note = ask("Why / what should happen instead? (optional, Enter to skip): ").strip()
                 note = raw_note or None
-        decision = Decision(finding=finding, accepted=accepted, note=note)
+        decision = Decision(finding=finding, accepted=accepted, note=note, pin=pin)
         decisions.append(decision)
         _log_decision(spec, decision, log_path)
         if not accepted:

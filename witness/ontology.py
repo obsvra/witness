@@ -1,6 +1,6 @@
 """Stage [1] Two-Step Synthesis: Ontology Extraction + Locked-Vocabulary Contracts (Unit 6).
 
-Splits NL -> Dafny spec synthesis into two sequential sub-steps (Stage 1)
+Splits NL -> Dafny spec synthesis into two sequential sub-steps (HANDOFF Stage 1)
 to prevent ad-hoc predicate and signature drift on richer domain specs:
 
   Step 1a (`extract_ontology` / `extract_and_check_ontology`):

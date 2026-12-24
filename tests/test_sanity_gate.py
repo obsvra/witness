@@ -271,10 +271,10 @@ class TestDafnyDiagnosticsAndRetryIntegration(unittest.TestCase):
         }
         client = _FakeAdapterClient([bad_payload, good_payload])
 
-        def fake_run(cmd, *args, **kwargs):
-            if "audit" in cmd:
-                return type("Completed", (), {"returncode": 0, "stdout": "Dafny auditor completed with 0 findings\n", "stderr": ""})()
-            return type("Completed", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        def fake_run(*args, **kwargs):
+            cmd = args[0] if args else []
+            out = "Dafny auditor completed with 0 findings\n" if "audit" in cmd else ""
+            return type("Completed", (), {"returncode": 0, "stdout": out, "stderr": ""})()
 
         with patch("witness.syntax_gate.subprocess.run", side_effect=fake_run):
             spec, result = draft_and_check("double a number", client=client)

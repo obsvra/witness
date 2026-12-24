@@ -289,6 +289,7 @@ class _FakeChatMessage:
     def __init__(self, content: str | None = None, tool_calls: list | None = None):
         self.content = content
         self.tool_calls = tool_calls
+        self.reasoning_content = None
 
 
 class _FakeChatChoice:
@@ -435,6 +436,122 @@ class TestLocalAndOpenAIBaseUrlRouting(unittest.TestCase):
         self.assertEqual(call_kwargs["model"], "qwen3-coder:32b")
         self.assertEqual(call_kwargs["tool_choice"]["type"], "function")
         self.assertNotIn("response_format", call_kwargs)
+
+    def test_local_tool_required_override(self):
+        client = _FakeOpenAIClient(
+            lambda kwargs, _: _FakeChatCompletion(
+                _FakeChatMessage(tool_calls=[_FakeToolCall(json.dumps(SAMPLE_DRAFT_PAYLOAD))])
+            )
+        )
+        with patch.dict(os.environ, {"WITNESS_LOCAL_STRUCTURED_MODE": "tool_required"}, clear=True):
+            spec = draft_spec("double a natural number", model="local/qwen/qwen4-35b-a3b", client=client)
+
+        self.assertEqual(spec.method_name, "Double")
+        call_kwargs = client.chat.completions.calls[0]
+        self.assertEqual(call_kwargs["model"], "qwen/qwen4-35b-a3b")
+        self.assertEqual(call_kwargs["tool_choice"], "required")
+        self.assertNotIn("response_format", call_kwargs)
+
+    def test_local_tool_choice_falls_back_to_required_on_400(self):
+        def _handler(kwargs, call_num):
+            if call_num == 1:
+                raise RuntimeError("Error code: 400 - Bad Request")
+            return _FakeChatCompletion(
+                _FakeChatMessage(tool_calls=[_FakeToolCall(json.dumps(SAMPLE_DRAFT_PAYLOAD))])
+            )
+
+        client = _FakeOpenAIClient(_handler)
+        with patch.dict(os.environ, {"WITNESS_LOCAL_STRUCTURED_MODE": "tool_choice"}, clear=True):
+            spec = draft_spec("double a natural number", model="local/qwen/qwen4-35b-a3b", client=client)
+
+        self.assertEqual(spec.method_name, "Double")
+        self.assertEqual(len(client.chat.completions.calls), 2)
+        self.assertEqual(client.chat.completions.calls[0]["tool_choice"]["type"], "function")
+        self.assertEqual(client.chat.completions.calls[1]["tool_choice"], "required")
+
+    def test_local_json_schema_falls_back_to_reasoning_content(self):
+        msg = _FakeChatMessage(content="")
+        msg.reasoning_content = json.dumps(SAMPLE_DRAFT_PAYLOAD)
+        client = _FakeOpenAIClient(lambda kwargs, _: _FakeChatCompletion(msg))
+        with patch.dict(os.environ, {}, clear=True):
+            spec = draft_spec("double a natural number", model="local/qwen/qwen4-35b-a3b", client=client)
+
+        self.assertEqual(spec.method_name, "Double")
+
+    def test_local_xml_tool_call_fallback_with_repeated_list_params(self):
+        xml_content = (
+            "Here is the formal specification:\n"
+            "<tool_call>\n"
+            "<function=submit_draft_spec>\n"
+            "<parameter=method_name>\nDouble\n</parameter>\n"
+            '<parameter=parameters>\n[{"name": "x", "type": "nat"}]\n</parameter>\n'
+            "<parameter=return_name>\ny\n</parameter>\n"
+            "<parameter=return_type>\nnat\n</parameter>\n"
+            "<parameter=requires>\n[]\n</parameter>\n"
+            '<parameter=ensures>\n["y == 2 * x"]\n</parameter>\n'
+            '<parameter=ensures>\n["y >= x"]\n</parameter>\n'
+            "</function>\n"
+            "</tool_call>"
+        )
+        client = _FakeOpenAIClient(lambda kwargs, _: _FakeChatCompletion(_FakeChatMessage(content=xml_content)))
+        with patch.dict(os.environ, {"WITNESS_LOCAL_STRUCTURED_MODE": "tool_required"}, clear=True):
+            spec = draft_spec("double a natural number", model="local/qwen/qwen4-35b-a3b", client=client)
+
+        self.assertEqual(spec.method_name, "Double")
+        self.assertEqual(spec.ensures, ["y == 2 * x", "y >= x"])
+
+    def test_local_prompt_json_mode(self):
+        client = _FakeOpenAIClient(
+            lambda kwargs, _: _FakeChatCompletion(
+                _FakeChatMessage(content="```json\n" + json.dumps(SAMPLE_DRAFT_PAYLOAD) + "\n```")
+            )
+        )
+        with patch.dict(
+            os.environ,
+            {"WITNESS_LOCAL_STRUCTURED_MODE": "prompt_json", "WITNESS_LOCAL_REASONING_EFFORT": "medium"},
+            clear=True,
+        ):
+            spec = draft_spec("double a natural number", model="local/qwen/qwen4-35b-a3b", client=client)
+
+        self.assertEqual(spec.method_name, "Double")
+        call_kwargs = client.chat.completions.calls[0]
+        self.assertNotIn("response_format", call_kwargs)
+        self.assertNotIn("tools", call_kwargs)
+        self.assertNotIn("tool_choice", call_kwargs)
+        self.assertEqual(call_kwargs["reasoning_effort"], "medium")
+
+    def test_local_thinking_budget_forwards_extra_body(self):
+        client = _FakeOpenAIClient(
+            lambda kwargs, _: _FakeChatCompletion(_FakeChatMessage(content=json.dumps(SAMPLE_DRAFT_PAYLOAD)))
+        )
+        with patch.dict(os.environ, {"WITNESS_LOCAL_STRUCTURED_MODE": "prompt_json"}, clear=True):
+            spec = draft_spec(
+                "double a natural number",
+                model="local/inkling-2-mini",
+                thinking_budget=6144,
+                client=client,
+            )
+
+        self.assertEqual(spec.method_name, "Double")
+        self.assertEqual(client.chat.completions.calls[0]["extra_body"], {"thinking_budget": 6144})
+
+        # Local calls without an explicit thinking_budget do NOT attach extra_body automatically.
+        default_local_client = _FakeOpenAIClient(
+            lambda kwargs, _: _FakeChatCompletion(_FakeChatMessage(content=json.dumps(SAMPLE_DRAFT_PAYLOAD)))
+        )
+        with patch.dict(os.environ, {"WITNESS_LOCAL_STRUCTURED_MODE": "prompt_json"}, clear=True):
+            draft_spec("double a natural number", model="local/inkling-2-mini", client=default_local_client)
+        self.assertNotIn("extra_body", default_local_client.chat.completions.calls[0])
+
+        # Non-local OpenAI-compatible calls do not attach extra_body thinking_budget.
+        remote_client = _FakeOpenAIClient(
+            lambda kwargs, _: _FakeChatCompletion(
+                _FakeChatMessage(tool_calls=[_FakeToolCall(json.dumps(SAMPLE_DRAFT_PAYLOAD))])
+            )
+        )
+        with patch.dict(os.environ, {}, clear=True):
+            draft_spec("double a natural number", model="gpt-4o", thinking_budget=6144, client=remote_client)
+        self.assertNotIn("extra_body", remote_client.chat.completions.calls[0])
 
 
 class _FakeBedrockClient:

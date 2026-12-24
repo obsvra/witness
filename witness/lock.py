@@ -21,12 +21,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from witness.confirm import ConfirmationResult
+from witness.confirm import ConfirmationResult, Decision
+from witness.critique import Finding
 from witness.draft import DraftSpec
 
 DEFAULT_SPECS_DIR = Path(__file__).resolve().parent.parent / "specs"
@@ -68,6 +69,43 @@ class LockedSpec:
     confirmations: list[dict[str, Any]] = field(default_factory=list)
 
 
+def build_pinned_ensures_clause(spec: DraftSpec, finding: Finding) -> str | None:
+    """Return a Dafny `ensures` clause pinning `finding.output` for `finding.inputs`."""
+    if finding.category.upper() == "C" or not finding.output:
+        return None
+    if any(p["name"] not in finding.inputs for p in spec.parameters):
+        return None
+    cond = " && ".join(f"{p['name']} == {finding.inputs[p['name']]}" for p in spec.parameters)
+    if not cond:
+        return f"{spec.return_name} == {finding.output}"
+    return f"({cond}) ==> {spec.return_name} == {finding.output}"
+
+
+def apply_pinned_examples(
+    spec: DraftSpec,
+    decisions: list[Decision],
+    *,
+    pin_all: bool = False,
+) -> tuple[DraftSpec, list[str]]:
+    """Return `(updated_spec, added_clauses)` with accepted pinned examples added to `ensures`."""
+    seen = {" ".join(e.split()) for e in spec.ensures}
+    added: list[str] = []
+    for d in decisions:
+        if not d.accepted or not (d.pin or pin_all):
+            continue
+        clause = build_pinned_ensures_clause(spec, d.finding)
+        if clause is None:
+            continue
+        norm = " ".join(clause.split())
+        if norm in seen:
+            continue
+        seen.add(norm)
+        added.append(clause)
+    if not added:
+        return spec, []
+    return replace(spec, ensures=[*spec.ensures, *added]), added
+
+
 def lock_spec(
     spec: DraftSpec,
     requirement: str,
@@ -75,6 +113,7 @@ def lock_spec(
     backend: str = "dafny",
     depends_on: list[str] | None = None,
     confirmed_by: str | None = None,
+    pin_accepted: bool = False,
 ) -> LockedSpec:
     """Package a confirmed spec into a hashed, lockable artifact.
 
@@ -89,10 +128,12 @@ def lock_spec(
     if not confirmation.all_accepted:
         raise ValueError("cannot lock a spec that has an unconfirmed or rejected finding")
 
-    spec_text = lower_to_whyml(spec) if backend == "whyml" else lower_to_dafny(spec)
+    effective_spec, _ = apply_pinned_examples(spec, confirmation.decisions, pin_all=pin_accepted)
+    spec_text = lower_to_whyml(effective_spec) if backend == "whyml" else lower_to_dafny(effective_spec)
     content_hash = hashlib.sha256(spec_text.encode()).hexdigest()
-    confirmations = [
-        {
+    confirmations: list[dict[str, Any]] = []
+    for d in confirmation.decisions:
+        entry: dict[str, Any] = {
             "inputs": dict(d.finding.inputs),
             "output": d.finding.output,
             "human_concern": d.finding.human_concern,
@@ -100,11 +141,21 @@ def lock_spec(
             "accepted": d.accepted,
             "note": d.note,
         }
-        for d in confirmation.decisions
-    ]
+        if d.accepted and (d.pin or pin_accepted):
+            clause = build_pinned_ensures_clause(spec, d.finding)
+            if clause is not None:
+                entry["pinned"] = True
+                entry["pinned_clause"] = clause
+        if d.decided_by is not None:
+            entry["decided_by"] = d.decided_by
+        if d.decided_at is not None:
+            entry["decided_at"] = d.decided_at
+        if d.finding_id is not None:
+            entry["finding_id"] = d.finding_id
+        confirmations.append(entry)
 
     return LockedSpec(
-        method_name=spec.method_name,
+        method_name=effective_spec.method_name,
         requirement=requirement,
         backend=backend,
         spec_text=spec_text,
@@ -112,7 +163,7 @@ def lock_spec(
         confirmed_at=datetime.now(timezone.utc).isoformat(),
         finding_count=len(confirmation.decisions),
         depends_on=depends_on or [],
-        draft_spec=asdict(spec),
+        draft_spec=asdict(effective_spec),
         confirmed_by=confirmed_by,
         confirmations=confirmations,
     )

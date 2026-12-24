@@ -1,4 +1,4 @@
-"""Deterministic & symbolic sanity gates (Stage 2).
+"""Deterministic & symbolic sanity gates (Unit 2 / HANDOFF Stage 2).
 
 Runs deterministic soundness checks on drafted specifications (pre-critique)
 and generated implementations (pre-verify):
@@ -408,7 +408,6 @@ def check_anti_cheat(source: str, backend: str = "dafny") -> AntiCheatResult:
                 )
             )
 
-    violations.sort(key=lambda v: (v.line, v.rule))
     violations.sort(key=lambda v: (v.line, v.rule))
     return AntiCheatResult(passed=not violations, violations=violations)
 

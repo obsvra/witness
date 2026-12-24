@@ -193,7 +193,7 @@ method PostTransaction(balanceCents: int, transactionCents: int) returns (accept
   }
 }
 """
-from witness.build import build_verified
+from witness.build import build_verified, parse_primary_signature
 from witness.bundle import (
     BUNDLE_FORMAT_VERSION,
     DSSE_PAYLOAD_TYPE,
@@ -201,7 +201,11 @@ from witness.bundle import (
     SIGSTORE_BUNDLE_MEDIA_TYPE,
     WITNESS_BUILD_PREDICATE_TYPE,
     WITNESS_PREDICATE_TYPE,
+    _build_checkers_for_method,
+    _parse_method_details,
     _resolve_dotnet_bin as _bundle_resolve_dotnet,
+    _verify_checkers_encode_contracts,
+    _verify_jar_contract_methods,
     build_dotnet_bundle,
     build_jvm_bundle,
     generate_signing_keypair,
@@ -452,7 +456,14 @@ class TestLiveJvmBundleEndToEnd(unittest.TestCase):
                     {
                         "format_version": "1",
                         "original_requirement": "Process payment and persist ledger",
-                        "verifiable_core": [],
+                        "verifiable_core": [
+                            {"name": "SplitPayment", "summary": "Split", "requirement": "", "rationale": "Pure"},
+                            {"name": "TransitionOrder", "summary": "Order", "requirement": "", "rationale": "Pure"},
+                            {"name": "SwapPairSeq", "summary": "Pair", "requirement": "", "rationale": "Pure"},
+                            {"name": "SafeDivide", "summary": "Div", "requirement": "", "rationale": "Pure"},
+                            {"name": "PostTransaction", "summary": "Tx", "requirement": "", "rationale": "Pure"},
+                            {"name": "PostLedger", "summary": "Ledger", "requirement": "", "rationale": "Pure"},
+                        ],
                         "unprovable_requirements": [
                             {
                                 "name": "LedgerDB",
@@ -727,8 +738,11 @@ public class ConsumerCheck {
       Object state0 = initLedger.invoke(null, BigInteger.valueOf(1000));
       assert Boolean.TRUE.equals(postInit.invoke(null, BigInteger.valueOf(1000), state0));
 
-      // Row precondition fails on 0; state remains state0.
+      // Precondition false (amountCents == 0): postPostLedger follows (pre ==> post) and returns true:
       assert Boolean.FALSE.equals(preLedger.invoke(null, state0, BigInteger.ZERO));
+      Object dummyStateZero = tup3Cls.getConstructor(Object.class, Object.class, Object.class)
+          .newInstance(state0, Boolean.FALSE, BigInteger.valueOf(9999));
+      assert Boolean.TRUE.equals(postCheckLedger.invoke(null, state0, BigInteger.ZERO, dummyStateZero));
 
       // Row 1: withdrawal (-2001) triggers $10 penalty -> balance -2001, txCount 1
       assert Boolean.TRUE.equals(preLedger.invoke(null, state0, BigInteger.valueOf(-2001)));
@@ -765,6 +779,12 @@ public class ConsumerCheck {
       Object badLedger = tup3Cls.getConstructor(Object.class, Object.class, Object.class)
           .newInstance(state1, Boolean.TRUE, BigInteger.valueOf(9999));
       assert Boolean.FALSE.equals(postCheckLedger.invoke(null, state1, BigInteger.valueOf(2500), badLedger));
+
+      // Corrupted txCount ONLY (balanceCents == 499, accepted == true, but txCount == 0 instead of 2) must fail:
+      Object wrongTxState = initLedger.invoke(null, BigInteger.valueOf(499));
+      Object badTxTup = tup3Cls.getConstructor(Object.class, Object.class, Object.class)
+          .newInstance(wrongTxState, Boolean.TRUE, BigInteger.valueOf(499));
+      assert Boolean.FALSE.equals(postCheckLedger.invoke(null, state1, BigInteger.valueOf(2500), badTxTup));
     }
     System.out.println("BUNDLE_JAVA_OK");
   }
@@ -884,7 +904,11 @@ class TestLiveDotnetBundleEndToEnd(unittest.TestCase):
                     {
                         "format_version": "1",
                         "original_requirement": "Split payments and post transactions",
-                        "verifiable_core": [],
+                        "verifiable_core": [
+                            {"name": "SplitPayment", "summary": "Split", "requirement": "", "rationale": "Pure"},
+                            {"name": "PostTransaction", "summary": "Tx", "requirement": "", "rationale": "Pure"},
+                            {"name": "PostLedger", "summary": "Ledger", "requirement": "", "rationale": "Pure"},
+                        ],
                         "unprovable_requirements": [
                             {
                                 "name": "LedgerDB",
@@ -1139,6 +1163,169 @@ class TestBuildProvenanceAttestation(unittest.TestCase):
                 self.assertTrue(ver_java.valid, msg=ver_java.errors)
                 assert ver_java.manifest is not None
                 _assert_valid_schema_doc(ver_java.manifest, att_schema)
+
+
+@unittest.skipUnless(_resolve_dafny() is not None, "Requires Dafny toolchain")
+class TestContractCheckerEquivalenceAndTriageDrift(unittest.TestCase):
+    def test_post_checker_equivalence_catches_omitted_clause(self) -> None:
+        dfy_path = _REPO_ROOT / "src" / "post_ledger.dfy"
+        raw_source = dfy_path.read_text()
+        sig = parse_primary_signature(raw_source)
+        returns, requires, ensures = _parse_method_details(raw_source, sig.method_name)
+
+        decls, meta = _build_checkers_for_method(
+            sig,
+            returns,
+            requires,
+            ensures,
+            include_pre=True,
+            include_post=True,
+            include_individual=True,
+            independent_individual=True,
+            wrap_multi_return_tuple=True,
+        )
+        # Body must use `==>` (pre ==> post), not `&&`
+        post_decl = next(d for d in decls if d.startswith("function postPostLedger("))
+        self.assertIn("==>", post_decl)
+
+        with tempfile.TemporaryDirectory(prefix="witness_eq_check_") as tmp:
+            tmp_path = Path(tmp)
+            ok_src = raw_source.rstrip() + "\n\n" + "\n\n".join(decls) + "\n"
+            ok, err = _verify_checkers_encode_contracts(
+                ok_src,
+                binary=_resolve_dafny(),
+                verify_path=tmp_path / "ok_eq.dfy",
+                sig=sig,
+                returns=returns,
+                meta=meta,
+                independent_individual=True,
+                wrap_multi_return_tuple=True,
+            )
+            self.assertTrue(ok, msg=err)
+
+            # Corrupt ONLY the synthesized postPostLedger body so it ignores txCount
+            # (simulating a buggy/narrower post checker that skips nextState.txCount)
+            idx = ok_src.index("function postPostLedger(")
+            head, tail = ok_src[:idx], ok_src[idx:]
+            bad_tail = tail.replace("state.txCount + 1", "nextState.txCount", 1)
+            self.assertNotEqual(tail, bad_tail)
+            bad_src = head + bad_tail
+            bad_src_check, bad_err = _verify_checkers_encode_contracts(
+                bad_src,
+                binary=_resolve_dafny(),
+                verify_path=tmp_path / "bad_eq.dfy",
+                sig=sig,
+                returns=returns,
+                meta=meta,
+                independent_individual=True,
+                wrap_multi_return_tuple=True,
+            )
+            self.assertFalse(bad_src_check)
+            self.assertTrue(bool(bad_err))
+
+    @unittest.skipUnless(_resolve_java_tools() is not None, "Requires javac/java")
+    def test_triage_structural_and_text_drift_and_missing_jar_checker(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="witness_triage_drift_") as tmp:
+            tmp_path = Path(tmp)
+            spec_dir = tmp_path / "specs"
+            src_dir = tmp_path / "src"
+            spec_dir.mkdir()
+            src_dir.mkdir()
+
+            dfy_src = (_REPO_ROOT / "src" / "post_ledger.dfy").read_text()
+            dfy_file = src_dir / "post_ledger.dfy"
+            dfy_file.write_text(dfy_src)
+            shutil.copy2(_REPO_ROOT / "specs" / "PostLedger.locked.json", spec_dir / "PostLedger.locked.json")
+
+            priv_pem = tmp_path / "ed.pem"
+            pub_pem = tmp_path / "ed.pub.pem"
+            generate_signing_keypair(priv_pem, pub_pem)
+
+            # 1. Structural drift (missing export + unknown core name) fails by default
+            bad_triage = tmp_path / "bad_triage.json"
+            bad_triage.write_text(
+                json.dumps(
+                    {
+                        "format_version": "1",
+                        "original_requirement": "Ledger",
+                        "verifiable_core": [
+                            {"name": "StaleFn", "summary": "x", "requirement": "old", "rationale": "x"}
+                        ],
+                        "unprovable_requirements": [],
+                    }
+                )
+            )
+            r_fail = build_jvm_bundle(
+                [dfy_file],
+                out_dir=tmp_path / "b_fail",
+                signing_key=priv_pem,
+                triage_path=bad_triage,
+                dafny_bin=_resolve_dafny(),
+            )
+            self.assertFalse(r_fail.success)
+            self.assertIn("Triage structural drift", r_fail.error or "")
+
+            # 2. allow_triage_drift=True downgrades structural drift to warnings
+            r_allow = build_jvm_bundle(
+                [dfy_file],
+                out_dir=tmp_path / "b_allow",
+                signing_key=priv_pem,
+                triage_path=bad_triage,
+                allow_triage_drift=True,
+                dafny_bin=_resolve_dafny(),
+            )
+            self.assertTrue(r_allow.success, msg=r_allow.error)
+            self.assertTrue(any("Triage structural drift" in w for w in r_allow.warnings))
+            v_default = verify_bundle(tmp_path / "b_allow", public_key=pub_pem)
+            self.assertFalse(v_default.valid)
+            v_allow = verify_bundle(tmp_path / "b_allow", public_key=pub_pem, allow_triage_drift=True)
+            self.assertTrue(v_allow.valid, msg=v_allow.errors)
+
+            # 3. Valid structure + differing requirement text warns by default, fails with strict_triage=True
+            text_drift_triage = tmp_path / "text_drift_triage.json"
+            text_drift_triage.write_text(
+                json.dumps(
+                    {
+                        "format_version": "1",
+                        "original_requirement": "Ledger",
+                        "verifiable_core": [
+                            {
+                                "name": "PostLedger",
+                                "summary": "Ledger transition",
+                                "requirement": "InitLedger accepts positive deposits only",
+                                "rationale": "Pure",
+                            }
+                        ],
+                        "unprovable_requirements": [],
+                    }
+                )
+            )
+            r_warn = build_jvm_bundle(
+                [dfy_file],
+                out_dir=tmp_path / "b_warn",
+                signing_key=priv_pem,
+                triage_path=text_drift_triage,
+                dafny_bin=_resolve_dafny(),
+            )
+            self.assertTrue(r_warn.success, msg=r_warn.error)
+            self.assertTrue(any("Triage requirement drift" in w for w in r_warn.warnings))
+
+            r_strict = build_jvm_bundle(
+                [dfy_file],
+                out_dir=tmp_path / "b_strict",
+                signing_key=priv_pem,
+                triage_path=text_drift_triage,
+                strict_triage=True,
+                dafny_bin=_resolve_dafny(),
+            )
+            self.assertFalse(r_strict.success)
+            self.assertIn("Triage requirement drift", r_strict.error or "")
+
+            # 4. JAR contract-method verifier flags missing check_method in manifest
+            manifest_copy = json.loads((tmp_path / "b_warn" / "witness-manifest.json").read_text())
+            manifest_copy["functions"][0]["contracts"]["post_check_method"] = "nonExistentPostChecker"
+            jar_errs = _verify_jar_contract_methods(tmp_path / "b_warn" / "code.jar", manifest_copy)
+            self.assertTrue(any("nonExistentPostChecker" in e for e in jar_errs))
 
 
 if __name__ == "__main__":

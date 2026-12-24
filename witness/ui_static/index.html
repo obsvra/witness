@@ -21,6 +21,10 @@
       <button class="tab active" data-tab="interview" role="tab" aria-selected="true">
         Adversarial Interview
       </button>
+      <button class="tab" data-tab="batch" role="tab" aria-selected="false">
+        Batch &amp; Inbox
+        <span id="inbox-count-pill" class="pill-count">0</span>
+      </button>
       <button class="tab" data-tab="repo" role="tab" aria-selected="false">
         Repo Dashboard
         <span id="repo-count-pill" class="pill-count">0</span>
@@ -34,6 +38,18 @@
       </button>
     </div>
   </header>
+
+  <div id="scoped-banner" class="scoped-banner hidden">
+    <div class="container scoped-banner-inner">
+      <div>
+        <strong id="scoped-reviewer-label">Scoped Review Mode</strong>
+        <span id="scoped-scope-meta" class="muted small"></span>
+      </div>
+      <div class="toolbar-actions">
+        <button id="scoped-inbox-btn" class="btn btn-ghost btn-sm" type="button">My Assigned Inbox</button>
+      </div>
+    </div>
+  </div>
 
   <main class="container">
     <!-- ================================================================ -->
@@ -121,6 +137,9 @@
               <button id="start-interview-btn" class="btn btn-primary" type="button">
                 Start Verification Interview
               </button>
+              <button id="retry-session-btn" class="btn btn-ghost hidden" type="button">
+                Retry Session
+              </button>
               <button id="cancel-session-btn" class="btn btn-ghost hidden" type="button">
                 Cancel Session
               </button>
@@ -136,6 +155,7 @@
                   <span id="session-status-badge" class="status-pill info">RUNNING</span>
                   <h3 id="session-method-title">Drafting specification…</h3>
                 </div>
+                <p id="session-requirement-text" class="small muted hidden"></p>
                 <p id="session-stage-message" class="muted">Starting…</p>
               </div>
               <div class="stage-elapsed">
@@ -184,17 +204,64 @@
               <div>
                 <h3>Review Mechanically Verified Edge Cases</h3>
                 <p class="muted small">
-                  Every example below is proven possible under the current draft contract. Accept behaviors you want, or reject ones that contradict your intent.
+                  Every example below is proven possible under the current draft spec. Click Yes if that behavior matches your intent, or No to send the spec back for revision.
                 </p>
               </div>
             </div>
             <div id="findings-list" class="finding-list"></div>
             <div class="decision-bar">
               <span id="decision-progress" class="muted small">0 / 0 reviewed</span>
-              <button id="submit-decisions-btn" class="btn btn-primary" type="button" disabled>
-                Submit Decisions
-              </button>
+              <div class="toolbar-actions">
+                <button id="save-progress-btn" class="btn btn-ghost hidden" type="button">
+                  Save Progress
+                </button>
+                <button id="submit-decisions-btn" class="btn btn-primary" type="button" disabled>
+                  Submit Decisions
+                </button>
+              </div>
             </div>
+          </div>
+
+          <!-- Zero-Finding Explicit Ratification Panel -->
+          <div id="ratification-panel" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>Explicit Contract Ratification Required</h3>
+                <p class="muted small">
+                  Zero adversarial edge cases were flagged for this contract. Witness never silently locks a spec without human sign-off.
+                </p>
+              </div>
+            </div>
+            <div id="ratification-summary" class="code-block"></div>
+            <div class="ratify-controls">
+              <input
+                type="text"
+                id="ratify-note-input"
+                class="reject-note-input"
+                placeholder="Optional feedback if requesting a redraft (e.g. 'also reject negative inputs')"
+              />
+              <div class="toolbar-actions">
+                <button id="ratify-redraft-btn" class="btn btn-ghost" type="button">
+                  Request Redraft
+                </button>
+                <button id="ratify-lock-btn" class="btn btn-primary" type="button">
+                  Confirm &amp; Lock Contract
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Conflict Resolution Panel (Multi-Interviewee Disagreement) -->
+          <div id="conflict-panel" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>Resolve Respondent Disagreement</h3>
+                <p class="muted small">
+                  Reviewers submitted opposing verdicts on these edge cases. Choose the binding outcome as arbiter.
+                </p>
+              </div>
+            </div>
+            <div id="conflict-list" class="finding-list"></div>
           </div>
 
           <!-- Final Verified Result Panel -->
@@ -238,7 +305,7 @@
             </div>
           </div>
 
-          <div class="card">
+          <div id="recent-sessions-card" class="card">
             <div class="card-header">
               <h3>Recent Sessions</h3>
             </div>
@@ -251,7 +318,249 @@
     </section>
 
     <!-- ================================================================ -->
-    <!-- TAB 2: REPO VERIFICATION DASHBOARD                               -->
+    <!-- TAB 2: BATCH QUEUE & UNIFIED INBOX                               -->
+    <!-- ================================================================ -->
+    <section id="tab-batch" class="tab-panel">
+      <div class="batch-grid">
+        <div class="batch-main">
+          <!-- Inbox Section -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h2>Needs Your Decision (Inbox)</h2>
+                <p class="muted small">
+                  Grouped by function. Workers run compute asynchronously; locking never proceeds without human review.
+                </p>
+              </div>
+              <div class="toolbar-actions">
+                <label class="reviewer-actor-wrap">
+                  <span class="muted small mono">As:</span>
+                  <input id="reviewer-actor-input" type="text" class="text-input text-input-sm" placeholder="reviewer id" />
+                </label>
+                <button id="packet-export-btn" class="btn btn-ghost btn-sm" type="button">Export Packet</button>
+                <button id="packet-export-html-btn" class="btn btn-ghost btn-sm" type="button">Export Offline HTML</button>
+                <button id="packet-import-btn" class="btn btn-ghost btn-sm" type="button">Import Packet</button>
+                <input id="packet-file-input" type="file" accept=".json,application/json" class="hidden" />
+                <button id="inbox-refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+              </div>
+            </div>
+            <div id="packet-dropzone" class="packet-dropzone">
+              Drop a completed <code>witness-review-response-*.json</code> file here to import decisions
+            </div>
+            <div id="inbox-list" class="finding-list">
+              <div class="muted small">Inbox clear — no sessions awaiting review.</div>
+            </div>
+          </div>
+
+          <!-- Scoped Review Link & Token Manager (toggled from a batch card) -->
+          <div id="share-link-card" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>Scoped Review Links <span id="share-target-badge" class="badge mono"></span></h3>
+                <p class="muted small">
+                  Issue a scoped Tailscale/web link that exposes only findings assigned to that respondent.
+                </p>
+              </div>
+              <button id="share-close-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+            </div>
+            <div class="share-form-grid">
+              <label class="option-group">
+                <span>Respondent ID</span>
+                <input id="share-actor-input" type="text" class="text-input" placeholder="e.g. alice" />
+              </label>
+              <label class="option-group">
+                <span>Role</span>
+                <input id="share-role-input" type="text" class="text-input" placeholder="e.g. legal" value="reviewer" />
+              </label>
+              <label class="option-group">
+                <span>Categories (optional)</span>
+                <input id="share-cats-input" type="text" class="text-input" placeholder="e.g. B,C" />
+              </label>
+              <label class="option-group">
+                <span>Expires</span>
+                <select id="share-expiry-select">
+                  <option value="7" selected>7 days</option>
+                  <option value="1">24 hours</option>
+                  <option value="30">30 days</option>
+                  <option value="0">No expiry</option>
+                </select>
+              </label>
+            </div>
+            <div class="composer-actions">
+              <label class="checkbox-pill">
+                <input id="share-blind-check" type="checkbox" checked />
+                <span>Blind votes (recommended)</span>
+              </label>
+              <label class="checkbox-pill">
+                <input id="share-arbiter-check" type="checkbox" />
+                <span>Can Resolve Conflicts (Arbiter)</span>
+              </label>
+              <button id="share-create-btn" class="btn btn-primary btn-sm" type="button">Create Review Link</button>
+            </div>
+            <div id="share-created-wrap" class="share-created-wrap hidden">
+              <input id="share-created-url" type="text" class="text-input mono" readonly />
+              <button id="share-copy-url-btn" class="btn btn-ghost btn-sm" type="button">Copy URL</button>
+              <a id="share-open-preview-link" class="btn btn-ghost btn-sm" href="/review" target="_blank" rel="noopener">Open Preview</a>
+            </div>
+            <div id="share-tokens-list" class="finding-list"></div>
+          </div>
+
+          <!-- Active Batches & Queue -->
+          <div id="active-batches-card" class="card">
+            <div class="card-header">
+              <div>
+                <h2>Active Batches &amp; Compute Queue</h2>
+                <p class="muted small">
+                  Stage [1]–[2] rounds are prioritized before Stage [6] proofs so your edge-case inbox fills first.
+                </p>
+              </div>
+              <div class="toolbar-actions">
+                <button id="batch-prove-all-btn" class="btn btn-ghost btn-sm" type="button">
+                  Prove All Locked
+                </button>
+                <button id="batch-refresh-btn" class="btn btn-ghost btn-sm" type="button">
+                  Refresh
+                </button>
+              </div>
+            </div>
+            <div id="batches-list" class="batches-list">
+              <div class="muted small">No batches created yet.</div>
+            </div>
+          </div>
+
+          <!-- Cloud Provider Batch Waves (Phase 4, 50% off async waves) -->
+          <div id="waves-card" class="card">
+            <div class="card-header">
+              <div>
+                <h3>Cloud Batch Waves (50% Off)</h3>
+                <p class="muted small">
+                  Submit overnight Gemini or Anthropic batch waves for Stage [1]–[2] / Stage [6]; local Dafny/Z3 gates still run on collection.
+                </p>
+              </div>
+              <div class="toolbar-actions">
+                <select id="wave-provider-select" aria-label="Batch wave provider">
+                  <option value="">Auto Provider</option>
+                  <option value="gemini">Gemini Batch</option>
+                  <option value="anthropic">Anthropic Batch</option>
+                </select>
+                <select id="wave-stage-select" aria-label="Batch wave stage">
+                  <option value="auto">Auto Stage</option>
+                  <option value="stage1_draft">Stage [1] Drafts</option>
+                  <option value="stage2_critique">Stage [2] Critiques</option>
+                  <option value="stage6_prove">Stage [6] Proofs</option>
+                </select>
+                <button id="wave-submit-btn" class="btn btn-primary btn-sm" type="button">Submit Wave</button>
+                <button id="wave-collect-all-btn" class="btn btn-ghost btn-sm" type="button">Collect Active</button>
+              </div>
+            </div>
+            <div id="waves-list" class="finding-list">
+              <div class="muted small">No cloud batch waves submitted yet.</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Batch Composer Sidebar -->
+        <aside class="batch-sidebar">
+          <div class="card">
+            <div class="card-header">
+              <h3>Queue a Batch</h3>
+            </div>
+
+            <label class="option-group batch-field">
+              <span>Batch Name</span>
+              <input id="batch-name-input" type="text" class="text-input" placeholder="e.g. billing-v2" />
+            </label>
+
+            <label class="checkbox-pill batch-triage-toggle">
+              <input type="checkbox" id="batch-triage-toggle" />
+              <span>Feature Spec Mode (Stage 0 Triage)</span>
+            </label>
+
+            <label class="option-group batch-field">
+              <span id="batch-input-label">Requirements (separate each function with a blank line)</span>
+              <textarea
+                id="batch-requirements-input"
+                rows="7"
+                placeholder="Apply a percentage fee capped at 500 cents.&#10;&#10;Split a payment of N cents evenly across k recipients."
+              ></textarea>
+            </label>
+
+            <div class="options-row">
+              <label class="option-group">
+                <span>Critique Mode</span>
+                <select id="batch-critique-mode">
+                  <option value="hybrid" selected>Hybrid</option>
+                  <option value="concrete">Concrete</option>
+                  <option value="symbolic">Symbolic</option>
+                </select>
+              </label>
+
+              <label class="option-group">
+                <span>Max Rounds</span>
+                <select id="batch-max-rounds">
+                  <option value="2">2 rounds</option>
+                  <option value="3" selected>3 rounds</option>
+                  <option value="4">4 rounds</option>
+                  <option value="5">5 rounds</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="option-checks batch-field">
+              <label class="checkbox-pill">
+                <input type="checkbox" id="batch-two-step" />
+                <span>Two-Step Ontology</span>
+              </label>
+              <label class="checkbox-pill">
+                <input type="checkbox" id="batch-lock-only" />
+                <span>Lock Only (Defer Stage 6)</span>
+              </label>
+            </div>
+
+            <details class="contract-drawer batch-field">
+              <summary>
+                <span>Multi-Interviewee Policy (Optional)</span>
+              </summary>
+              <div class="policy-fields">
+                <div class="options-row">
+                  <label class="option-group">
+                    <span>Quorum</span>
+                    <input id="batch-quorum-input" type="number" min="1" max="10" value="1" class="text-input text-input-sm" />
+                  </label>
+                  <label class="option-group">
+                    <span>Arbiter ID</span>
+                    <input id="batch-arbiter-input" type="text" class="text-input text-input-sm" placeholder="e.g. kevin" />
+                  </label>
+                </div>
+                <label class="option-group">
+                  <span>Respondents (one per line: id:role:A,B)</span>
+                  <textarea id="batch-respondents-input" rows="3" placeholder="alice:eng:A&#10;bob:legal:B,C"></textarea>
+                </label>
+                <label class="option-group">
+                  <span>Category Routing (optional: B=legal,eng)</span>
+                  <textarea id="batch-routing-input" rows="2" placeholder="A=eng&#10;B=legal,eng"></textarea>
+                </label>
+              </div>
+            </details>
+
+            <div id="batch-triage-preview" class="triage-preview hidden"></div>
+
+            <div class="composer-actions">
+              <button id="batch-run-triage-btn" class="btn btn-ghost hidden" type="button">
+                Analyze Core (Stage 0)
+              </button>
+              <button id="batch-create-btn" class="btn btn-primary" type="button">
+                Queue Batch
+              </button>
+              <span id="batch-composer-error" class="error-inline"></span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- TAB 3: REPO VERIFICATION DASHBOARD                               -->
     <!-- ================================================================ -->
     <section id="tab-repo" class="tab-panel">
       <div class="metrics-strip">

@@ -43,8 +43,11 @@ reasonably discharge.
 verification gate, the fuzz harness) assumes purely functional, \
 side-effect-free values throughout. This isn't a style preference, \
 it's a hard requirement of the rest of the pipeline.
-- If the contract needs a helper concept (e.g. summing a sequence), \
-define it as a separate Dafny `function`, not inline.
+- Dafny has NO built-in `sum`, `min`, `max`, or `abs` functions. If the \
+contract uses a helper concept (e.g. summing a sequence), you MUST define it \
+as a complete pure Dafny `function` inside `helper_functions` (for example: \
+`function SumSeq(s: seq<int>): int { if |s| == 0 then 0 else s[0] + SumSeq(s[1..]) }`), \
+never inline or un-declared.
 - Use `requires` for preconditions on the inputs, `ensures` for \
 guarantees about the output.
 """
@@ -80,7 +83,7 @@ DRAFT_SPEC_TOOL = {
             "requires": {"type": "array", "items": {"type": "string"}},
             "ensures": {"type": "array", "items": {"type": "string"}},
         },
-        "required": ["method_name", "parameters", "return_name", "return_type", "requires", "ensures"],
+        "required": ["helper_functions", "method_name", "parameters", "return_name", "return_type", "requires", "ensures"],
     },
 }
 
@@ -144,7 +147,7 @@ WHYML_SUBMIT_TOOL = {
             "requires": {"type": "array", "items": {"type": "string"}},
             "ensures": {"type": "array", "items": {"type": "string"}},
         },
-        "required": ["method_name", "parameters", "return_name", "return_type", "requires", "ensures"],
+        "required": ["helper_functions", "method_name", "parameters", "return_name", "return_type", "requires", "ensures"],
     },
 }
 
@@ -236,6 +239,70 @@ def _draft_spec_from_data(data: dict[str, Any]) -> DraftSpec:
     )
 
 
+def build_draft_request(
+    requirement: str,
+    *,
+    model: str | None = None,
+    previous_attempt: str | None = None,
+    previous_error: str | None = None,
+    backend: str = "dafny",
+    provider: str | None = None,
+    thinking_budget: int | None = None,
+    cached_content: str | None = None,
+    feedback_constraints: str | None = None,
+    load_dotenv: bool = True,
+    auto_detect_key: bool = True,
+) -> StructuredRequest:
+    """Build the Stage [1] `StructuredRequest` without executing the LLM call."""
+    config = resolve_stage_config(
+        1,
+        model=model,
+        provider=provider,
+        default_model=DEFAULT_MODEL,
+        thinking_budget=thinking_budget,
+        cached_content=cached_content,
+        load_dotenv=load_dotenv,
+        auto_detect_key=auto_detect_key,
+    )
+
+    label = "Dafny" if backend == "dafny" else "WhyML"
+    parts = [f"Natural-language requirement:\n\n{requirement}"]
+    if feedback_constraints:
+        parts.append(
+            "User confirmation feedback from prior review round(s) -- revise the "
+            "specification so that EVERY accepted behavior remains permitted and "
+            "EVERY rejected behavior is excluded (keep the same method and "
+            "parameter names unless a rejection specifically requires changing a "
+            "type or signature):\n\n"
+            + feedback_constraints
+        )
+    if previous_attempt is not None:
+        parts.append(f"Previous attempt (failed {label} sanity/syntax/constraint gate):\n\n{previous_attempt}")
+        err_text = previous_error or ""
+        if backend == "dafny" and "unresolved identifier" in err_text.lower():
+            err_text += (
+                "\n\nHint: Dafny has no built-in `sum`/`min`/`max`/`abs` functions — "
+                "declare every helper referenced in requires/ensures inside `helper_functions`."
+            )
+        parts.append(f"Gate error:\n\n{err_text}")
+
+    system_prompt = SYSTEM_PROMPT if backend == "dafny" else WHYML_SYSTEM_PROMPT
+    tool = DRAFT_SPEC_TOOL if backend == "dafny" else WHYML_SUBMIT_TOOL
+
+    return StructuredRequest(
+        system_prompt=system_prompt,
+        user_content="\n\n".join(parts),
+        tool_name=tool["name"],
+        tool_description=tool["description"],
+        json_schema=tool["input_schema"],
+        model=config.model,
+        max_tokens=2048,
+        provider=config.provider,
+        thinking_budget=config.thinking_budget,
+        cached_content=config.cached_content,
+    )
+
+
 def draft_spec(
     requirement: str,
     model: str | None = None,
@@ -266,46 +333,18 @@ def draft_spec(
     `backend`: "dafny" (default, unchanged behavior) or "whyml" -- selects
     the system prompt, tool schema, and rendering format.
     """
-    config = resolve_stage_config(
-        1,
+    request = build_draft_request(
+        requirement,
         model=model,
+        previous_attempt=previous_attempt,
+        previous_error=previous_error,
+        backend=backend,
         provider=provider,
-        default_model=DEFAULT_MODEL,
         thinking_budget=thinking_budget,
         cached_content=cached_content,
+        feedback_constraints=feedback_constraints,
         load_dotenv=(client is None),
         auto_detect_key=(client is None),
-    )
-
-    label = "Dafny" if backend == "dafny" else "WhyML"
-    parts = [f"Natural-language requirement:\n\n{requirement}"]
-    if feedback_constraints:
-        parts.append(
-            "User confirmation feedback from prior review round(s) -- revise the "
-            "specification so that EVERY accepted behavior remains permitted and "
-            "EVERY rejected behavior is excluded (keep the same method and "
-            "parameter names unless a rejection specifically requires changing a "
-            "type or signature):\n\n"
-            + feedback_constraints
-        )
-    if previous_attempt is not None:
-        parts.append(f"Previous attempt (failed {label} sanity/syntax/constraint gate):\n\n{previous_attempt}")
-        parts.append(f"Gate error:\n\n{previous_error}")
-
-    system_prompt = SYSTEM_PROMPT if backend == "dafny" else WHYML_SYSTEM_PROMPT
-    tool = DRAFT_SPEC_TOOL if backend == "dafny" else WHYML_SUBMIT_TOOL
-
-    request = StructuredRequest(
-        system_prompt=system_prompt,
-        user_content="\n\n".join(parts),
-        tool_name=tool["name"],
-        tool_description=tool["description"],
-        json_schema=tool["input_schema"],
-        model=config.model,
-        max_tokens=2048,
-        provider=config.provider,
-        thinking_budget=config.thinking_budget,
-        cached_content=config.cached_content,
     )
     data = call_structured(request, client=client)
     return _draft_spec_from_data(data)

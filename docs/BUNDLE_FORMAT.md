@@ -59,6 +59,7 @@ Producer requirements:
 | `runtime` | `.NET` (opt. JVM) | `"dotnet"` for `.NET` bundles (omitted or `"jvm"` for JVM). |
 | `bundle_name`, `bundle_version`, `witness_version` | Both | Logical bundle metadata and producer version. |
 | `toolchain` | Both | JVM: `{"dafny", "z3", "toolchain_hash", "java_release"}`. `.NET`: `{"dafny", "z3", "toolchain_hash", "dotnet_tfm"}`. |
+| `trusted_computing_base` | Both (optional in v1) | Structured TCB metadata (`schema_version`, `verifier` with `binary_fingerprint`, `gates_enforced`, `target_runtime`, `integer_boundary`, `wrapper_shims`, and `not_in_tcb`). Also included in signed DSSE bundle predicates and build provenance attestations. |
 | `code_jar` / `code_dll` | JVM / `.NET` | Artifact filename, 64-hex `sha256`, `size_bytes`, `dependencies: []`, and `bundled_runtime` metadata. |
 | `exports` | Both | Explicit unique list of exported public function names, distinguishing public entrypoints from bundled runtime types. |
 | `spec_hash`, `proof_certificate_id` | Both | Specification digest and SHA-256 binding `(spec_hash, impl_hash, toolchain_hash, code_sha256)`. |
@@ -73,7 +74,7 @@ Producer requirements:
 - Type & invocation metadata match the runtime:
   - **JVM**: `invocation.class` + `java_type` / `java_return_type`; `return_shape` is `"void"`, `"single"`, or `"tuple"` (`dafny.TupleN`), and `post<Method>` takes `(parameters..., dafny.TupleN)` even for named multi-returns (`results[]` keeps semantic names such as `accepted`, `newBalance`).
   - **.NET**: `invocation.type` + `clr_type` / `clr_return_type` (`System.Numerics.BigInteger`, `System.Boolean`, `Dafny.ISequence`, etc.); native Dafny multi-return methods (`returns (accepted: bool, newBalance: int)`) map to CLR `out` parameters (`return_shape: "out_params"`, `clr_return_type: "System.Void"`), and `post<Method>` takes `(parameters..., out_results...)` flat so the consumer's `object[]` reflection array passes straight into `post<Method>` cleanly.
-- Synthesized `pre*` / `post*` boolean checkers widen top-level `nat` arguments to `int` (`BigInteger`) and explicitly guard `arg >= 0` so negative inputs from untyped hosts return `false`.
+- Synthesized `pre*` / `post*` boolean checkers widen top-level `nat` arguments to `int` (`BigInteger`) and explicitly guard `arg >= 0` so negative inputs from untyped hosts return `false`. `post<Method>` encodes `(preconditions) ==> (postconditions)`: it returns `true` when preconditions fail (matching Dafny's `ensures` semantics), and hosts wanting the narrower obligation compute `pre && post`. Producers mechanically verify via Dafny/Z3 that `post<Method>` encodes every clause listed in `contracts.postconditions[]`, and bundle verification checks that every declared `check_method` is present in `code.jar`.
 
 ### 4.3 Stateful Functions (`invocation.kind: "state_passing"`)
 
@@ -108,7 +109,7 @@ Before loading classes/assemblies or importing built outputs, a conformant Consu
 
 1. **Verify cryptographic attestation**: Compute `DSSEv1` PAE bytes over the decoded in-toto Statement JSON and verify `dsseEnvelope.signatures[0].sig` against the pinned SPKI public key (rejecting unsigned bundles unless explicitly overridden by local dev policy).
 2. **Verify artifact digests**: Confirm every `subject[]` entry in the in-toto Statement matches the exact SHA-256 bytes read from disk (`code.jar`/`code.dll`, `witness-manifest.json`, optional `triage.json`, or all `witness build` files), and confirm `manifest.code_jar.sha256` / `manifest.code_dll.sha256` matches.
-3. **Validate manifest & policy**: Validate against the runtime's v1 JSON Schema, require every export in `functions[]` to have `verdict == "VERIFIED"`, and enforce locked-spec policy (`spec_lock_status == "locked"`, matching `locked_spec_hash`) when enabled.
+3. **Validate manifest, policy, and triage consistency**: Validate against the runtime's v1 JSON Schema, require every export in `functions[]` to have `verdict == "VERIFIED"`, enforce locked-spec policy (`spec_lock_status == "locked"`, matching `locked_spec_hash`) when enabled, and when `triage.json` is bundled confirm `verifiable_core[]` structurally covers `exports` / initializers (reporting requirement text drift as warnings or hard errors under `--strict-triage`).
 4. **Verify purity claims**: Confirm `attestations.no_io`, `no_clock`, `no_threads`, `no_random` are `true` and `violations` is empty (and optionally re-run the binary constant-pool / ECMA-335 scan).
 5. **Isolate loading**: Load `code.jar` in a fresh `URLClassLoader` (parent `PlatformClassLoader`) or `code.dll` in an isolated `AssemblyLoadContext`.
 6. **Enforce boundary contracts**: Check `contracts.pre_check_method` / parameter bounds on untrusted inputs and optionally validate `contracts.post_check_method`.

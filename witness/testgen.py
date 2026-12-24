@@ -1,4 +1,4 @@
-"""Downstream boundary test suite export via `dafny generate-tests`.
+"""Downstream boundary test suite export via `dafny generate-tests` (Unit 7 / HANDOFF Stage 4).
 
 Empirically verified against Dafny 4.11.0:
   `dafny generate-tests <Block|InlinedBlock|Path> <file.dfy>` requires:
@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from witness.dafny_runner import DEFAULT_DAFNY_PATH, run_dafny
+from witness.lock import LockedSpec, draft_spec_from_locked, load_locked_spec
 
 SUPPORTED_TESTGEN_MODES = ("Block", "InlinedBlock", "Path")
 
@@ -103,6 +104,46 @@ def _normalize_generated_tests(raw_stdout: str, target_module: str, source_stem:
     return "\n".join(lines).strip() + "\n"
 
 
+def render_confirmed_example_tests(
+    locked: LockedSpec,
+    mod_name: str,
+    *,
+    pinned_only: bool = True,
+) -> tuple[str, int]:
+    """Render Dafny `{:test}` methods asserting confirmed (or pinned) interview examples."""
+    spec = draft_spec_from_locked(locked)
+    if spec is None:
+        return "", 0
+    methods: list[str] = []
+    idx = 0
+    for conf in locked.confirmations or []:
+        if not conf.get("accepted") or not conf.get("output"):
+            continue
+        if pinned_only and not conf.get("pinned"):
+            continue
+        inputs = conf.get("inputs") or {}
+        if not isinstance(inputs, dict):
+            continue
+        if any(p["name"] not in inputs for p in spec.parameters):
+            continue
+        idx += 1
+        args = ", ".join(str(inputs[p["name"]]) for p in spec.parameters)
+        expected = str(conf["output"]).strip()
+        methods.append(
+            "\n".join(
+                [
+                    f"  method {{:test}} WitnessPinnedExample_{idx}() {{",
+                    f"    var actual := {mod_name}.{spec.method_name}({args});",
+                    f"    expect actual == {expected};",
+                    "  }",
+                ]
+            )
+        )
+    if not methods:
+        return "", 0
+    return "\n\n".join(methods), len(methods)
+
+
 def generate_boundary_tests(
     dfy_path: Path,
     method_name: str | None = None,
@@ -112,6 +153,7 @@ def generate_boundary_tests(
     dafny_bin: Path | str | None = None,
     loop_unroll: int = -1,
     length_limit: int = 0,
+    spec_path: Path | None = None,
 ) -> TestGenResult:
     """Invoke `dafny generate-tests` on `dfy_path` and return/save the boundary test suite."""
     if mode not in SUPPORTED_TESTGEN_MODES:
@@ -145,6 +187,32 @@ def generate_boundary_tests(
         )
 
     cleaned_tests = _normalize_generated_tests(proc.stdout, mod_name, dfy_path.stem)
+
+    # Inject pinned confirmed-example `{:test}` methods from the locked spec if present.
+    effective_spec: Path | None = Path(spec_path) if spec_path is not None else None
+    if effective_spec is None and dfy_path.parent.name == "src":
+        cand_lock = dfy_path.parent.parent / "specs" / f"{target_method}.locked.json"
+        if cand_lock.exists():
+            effective_spec = cand_lock
+    if effective_spec is not None and effective_spec.exists():
+        pinned_block, pinned_count = render_confirmed_example_tests(
+            load_locked_spec(effective_spec), mod_name, pinned_only=True
+        )
+        if pinned_count > 0:
+            close_idx = cleaned_tests.rfind("}")
+            if close_idx != -1:
+                cleaned_tests = (
+                    cleaned_tests[:close_idx].rstrip()
+                    + "\n\n"
+                    + pinned_block
+                    + "\n}\n"
+                )
+            else:
+                cleaned_tests = (
+                    cleaned_tests.rstrip()
+                    + f"\n\nmodule {mod_name}UnitTests {{\n{pinned_block}\n}}\n"
+                )
+
     # Prepend the wrapped target module so the exported test file is completely
     # self-contained and verifiable/runnable on its own.
     standalone_suite = wrapped_source.rstrip() + "\n\n" + cleaned_tests

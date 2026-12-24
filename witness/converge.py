@@ -94,6 +94,18 @@ class RoundRecord:
 
 
 @dataclass(frozen=True)
+class DraftCritiqueStepResult:
+    status: str  # "findings_ready" | "zero_findings" | "syntax_failed" | "constraint_failed"
+    round_number: int
+    spec: DraftSpec
+    syntax_result: SyntaxCheckResult
+    constraint_result: ConstraintCheckResult | None
+    substantive_findings: list[Finding] = field(default_factory=list)
+    skipped_findings: list[Finding] = field(default_factory=list)
+    last_errors: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class ConvergenceResult:
     converged: bool
     status: str  # "converged" | "syntax_failed" | "constraint_failed" | "max_rounds_exceeded"
@@ -364,6 +376,204 @@ def check_constraints(
     )
 
 
+def run_draft_and_critique_round(
+    requirement: str,
+    *,
+    round_number: int = 1,
+    prior_spec: DraftSpec | None = None,
+    accepted: list[Decision] | None = None,
+    rejected: list[Decision] | None = None,
+    locked_ontology: OntologyModel | None = None,
+    clarifications: dict[str, str] | None = None,
+    max_draft_attempts: int = DEFAULT_MAX_DRAFT_ATTEMPTS,
+    backend: str = "dafny",
+    critique_mode: str = "concrete",
+    provider: str | None = None,
+    stage1_model: str | None = None,
+    stage2_model: str | None = None,
+    draft_client: Any = None,
+    critique_client: Any = None,
+    symbolic_client: Any = None,
+    dafny_bin: Path | str | None = None,
+    why3_bin: str | None = None,
+    check_vacuity: bool = True,
+    strict_vacuity: bool = False,
+    timer: RunTimer | None = None,
+    syntax_checker: Callable[[DraftSpec], SyntaxCheckResult] | None = None,
+    finding_verifier: Callable[[DraftSpec, Finding], Finding] | None = None,
+    symbolic_attack_executor: Callable[[DraftSpec, SymbolicAttack], AttackExecutionResult] | None = None,
+    on_spec_ready: Callable[[int, DraftSpec, SyntaxCheckResult], None] | None = None,
+) -> DraftCritiqueStepResult:
+    """Run one stateless Stage [1] (draft + sanity/constraint gates) and Stage [2]
+    (adversarial critique + mechanical verification gate) round.
+
+    Shared by both synchronous `converge_spec()` and durable async `SessionStore`
+    stepping so local/cloud workers checkpoint cleanly between rounds.
+    """
+    if critique_mode not in SUPPORTED_CRITIQUE_MODES:
+        raise ValueError(
+            f"Unsupported critique_mode {critique_mode!r}; expected one of {', '.join(SUPPORTED_CRITIQUE_MODES)}"
+        )
+    if backend != "dafny" and critique_mode == "symbolic":
+        raise ValueError("critique_mode='symbolic' is currently supported for backend='dafny' only")
+
+    run_syntax_check = syntax_checker or (
+        lambda s: check_draft_syntax(
+            s,
+            dafny_bin=dafny_bin,
+            backend=backend,
+            why3_bin=why3_bin,
+            check_vacuity=check_vacuity,
+            strict_vacuity=strict_vacuity,
+        )
+    )
+    run_finding_verify = finding_verifier or (
+        lambda s, f: verify_finding(s, f, dafny_bin=dafny_bin, backend=backend, why3_bin=why3_bin)
+    )
+
+    def _stage_ctx(name: str):
+        return timer.stage(name) if timer is not None else nullcontext()
+
+    accepted_list = list(accepted or [])
+    rejected_list = list(rejected or [])
+    clarifs = dict(clarifications or {})
+    feedback_constraints = (
+        format_feedback_constraints(prior_spec, accepted_list, rejected_list, backend=backend)
+        if (accepted_list or rejected_list)
+        else None
+    )
+
+    previous_attempt: str | None = None
+    previous_error: str | None = None
+    candidate_spec: DraftSpec | None = None
+    syntax_result: SyntaxCheckResult | None = None
+    constraint_result: ConstraintCheckResult | None = None
+    failure_status = "syntax_failed"
+
+    with _stage_ctx(f"round{round_number}_draft_and_gates"):
+        for _ in range(max_draft_attempts):
+            if locked_ontology is not None:
+                candidate_spec = draft_from_ontology(
+                    requirement,
+                    locked_ontology,
+                    clarifs,
+                    model=stage1_model,
+                    client=draft_client,
+                    provider=provider,
+                    previous_attempt=previous_attempt,
+                    previous_error=previous_error,
+                    feedback_constraints=feedback_constraints,
+                )
+            else:
+                candidate_spec = draft_spec(
+                    requirement,
+                    model=stage1_model,
+                    client=draft_client,
+                    previous_attempt=previous_attempt,
+                    previous_error=previous_error,
+                    backend=backend,
+                    provider=provider,
+                    feedback_constraints=feedback_constraints,
+                )
+            syntax_result = run_syntax_check(candidate_spec)
+            if not syntax_result.passed:
+                failure_status = "syntax_failed"
+                previous_attempt = (
+                    candidate_spec.to_whyml() if backend == "whyml" else candidate_spec.to_dafny()
+                )
+                previous_error = "\n".join(syntax_result.unexpected_errors)
+                constraint_result = None
+                continue
+
+            if accepted_list or rejected_list:
+                constraint_result = check_constraints(
+                    candidate_spec,
+                    accepted_list,
+                    rejected_list,
+                    backend=backend,
+                    dafny_bin=dafny_bin,
+                    why3_bin=why3_bin,
+                    finding_verifier=run_finding_verify,
+                )
+                if not constraint_result.passed:
+                    failure_status = "constraint_failed"
+                    previous_attempt = (
+                        candidate_spec.to_whyml() if backend == "whyml" else candidate_spec.to_dafny()
+                    )
+                    previous_error = "\n".join(constraint_result.format_errors())
+                    continue
+            else:
+                constraint_result = None
+
+            break
+
+    assert candidate_spec is not None and syntax_result is not None
+    if not syntax_result.passed or (constraint_result is not None and not constraint_result.passed):
+        last_errors = (
+            syntax_result.unexpected_errors
+            if not syntax_result.passed
+            else (constraint_result.format_errors() if constraint_result else [])
+        )
+        return DraftCritiqueStepResult(
+            status=failure_status,
+            round_number=round_number,
+            spec=candidate_spec,
+            syntax_result=syntax_result,
+            constraint_result=constraint_result,
+            last_errors=last_errors,
+        )
+
+    if on_spec_ready is not None:
+        on_spec_ready(round_number, candidate_spec, syntax_result)
+
+    prior_summary = (
+        format_prior_decisions_for_critic(accepted_list, rejected_list)
+        if (accepted_list or rejected_list)
+        else None
+    )
+    gate_passed: list[Finding] = []
+    if critique_mode in ("symbolic", "hybrid") and backend == "dafny":
+        with _stage_ctx(f"round{round_number}_symbolic_critique"):
+            sym_findings, _ = symbolic_critique_and_verify(
+                candidate_spec,
+                requirement,
+                model=stage2_model,
+                client=symbolic_client if symbolic_client is not None else critique_client,
+                provider=provider,
+                prior_decisions_summary=prior_summary,
+                dafny_bin=dafny_bin,
+                attack_executor=symbolic_attack_executor,
+            )
+        gate_passed.extend(sym_findings)
+
+    if critique_mode in ("concrete", "hybrid") or backend != "dafny":
+        with _stage_ctx(f"round{round_number}_critique_api_call"):
+            raw_findings = critique_spec(
+                candidate_spec,
+                requirement,
+                model=stage2_model,
+                client=critique_client,
+                backend=backend,
+                provider=provider,
+                prior_decisions_summary=prior_summary,
+            )
+        with _stage_ctx(f"round{round_number}_verification_gate"):
+            gate_passed.extend(
+                f for f in (run_finding_verify(candidate_spec, r) for r in raw_findings) if f.gate_passed
+            )
+
+    substantive, skipped = filter_substantive_new_findings(gate_passed, accepted_list)
+    return DraftCritiqueStepResult(
+        status="findings_ready" if substantive else "zero_findings",
+        round_number=round_number,
+        spec=candidate_spec,
+        syntax_result=syntax_result,
+        constraint_result=constraint_result,
+        substantive_findings=substantive,
+        skipped_findings=skipped,
+    )
+
+
 def converge_spec(
     requirement: str,
     *,
@@ -407,20 +617,6 @@ def converge_spec(
         raise ValueError("critique_mode='symbolic' is currently supported for backend='dafny' only")
     if backend != "dafny" and two_step:
         raise ValueError("two_step synthesis is currently supported for backend='dafny' only")
-
-    run_syntax_check = syntax_checker or (
-        lambda s: check_draft_syntax(
-            s,
-            dafny_bin=dafny_bin,
-            backend=backend,
-            why3_bin=why3_bin,
-            check_vacuity=check_vacuity,
-            strict_vacuity=strict_vacuity,
-        )
-    )
-    run_finding_verify = finding_verifier or (
-        lambda s, f: verify_finding(s, f, dafny_bin=dafny_bin, backend=backend, why3_bin=why3_bin)
-    )
 
     def _stage_ctx(name: str):
         return timer.stage(name) if timer is not None else nullcontext()
@@ -466,153 +662,67 @@ def converge_spec(
         if on_round_start is not None:
             on_round_start(round_num, max_rounds)
 
-        feedback_constraints = (
-            format_feedback_constraints(current_spec, accepted, rejected, backend=backend)
-            if (accepted or rejected)
-            else None
+        step = run_draft_and_critique_round(
+            requirement,
+            round_number=round_num,
+            prior_spec=current_spec,
+            accepted=accepted,
+            rejected=rejected,
+            locked_ontology=locked_ontology,
+            clarifications=clarifications,
+            max_draft_attempts=max_draft_attempts,
+            backend=backend,
+            critique_mode=critique_mode,
+            provider=provider,
+            stage1_model=stage1_model,
+            stage2_model=stage2_model,
+            draft_client=draft_client,
+            critique_client=critique_client,
+            symbolic_client=symbolic_client,
+            dafny_bin=dafny_bin,
+            why3_bin=why3_bin,
+            check_vacuity=check_vacuity,
+            strict_vacuity=strict_vacuity,
+            timer=timer,
+            syntax_checker=syntax_checker,
+            finding_verifier=finding_verifier,
+            symbolic_attack_executor=symbolic_attack_executor,
+            on_spec_ready=on_spec_ready,
         )
 
-        # Stage [1] + deterministic sanity/syntax + mechanical constraint checks.
-        previous_attempt: str | None = None
-        previous_error: str | None = None
-        candidate_spec: DraftSpec | None = None
-        syntax_result: SyntaxCheckResult | None = None
-        constraint_result: ConstraintCheckResult | None = None
-        failure_status = "syntax_failed"
-
-        with _stage_ctx(f"round{round_num}_draft_and_gates"):
-            for _ in range(max_draft_attempts):
-                if locked_ontology is not None:
-                    candidate_spec = draft_from_ontology(
-                        requirement,
-                        locked_ontology,
-                        clarifications,
-                        model=stage1_model,
-                        client=draft_client,
-                        provider=provider,
-                        previous_attempt=previous_attempt,
-                        previous_error=previous_error,
-                        feedback_constraints=feedback_constraints,
-                    )
-                else:
-                    candidate_spec = draft_spec(
-                        requirement,
-                        model=stage1_model,
-                        client=draft_client,
-                        previous_attempt=previous_attempt,
-                        previous_error=previous_error,
-                        backend=backend,
-                        provider=provider,
-                        feedback_constraints=feedback_constraints,
-                    )
-                syntax_result = run_syntax_check(candidate_spec)
-                if not syntax_result.passed:
-                    failure_status = "syntax_failed"
-                    previous_attempt = (
-                        candidate_spec.to_whyml() if backend == "whyml" else candidate_spec.to_dafny()
-                    )
-                    previous_error = "\n".join(syntax_result.unexpected_errors)
-                    constraint_result = None
-                    continue
-
-                if accepted or rejected:
-                    constraint_result = check_constraints(
-                        candidate_spec,
-                        accepted,
-                        rejected,
-                        backend=backend,
-                        dafny_bin=dafny_bin,
-                        why3_bin=why3_bin,
-                        finding_verifier=run_finding_verify,
-                    )
-                    if not constraint_result.passed:
-                        failure_status = "constraint_failed"
-                        previous_attempt = (
-                            candidate_spec.to_whyml() if backend == "whyml" else candidate_spec.to_dafny()
-                        )
-                        previous_error = "\n".join(constraint_result.format_errors())
-                        continue
-                else:
-                    constraint_result = None
-
-                break
-
-        assert candidate_spec is not None and syntax_result is not None
-        if not syntax_result.passed or (constraint_result is not None and not constraint_result.passed):
-            last_errors = (
-                syntax_result.unexpected_errors
-                if not syntax_result.passed
-                else (constraint_result.format_errors() if constraint_result else [])
-            )
+        if step.status in ("syntax_failed", "constraint_failed"):
             rounds.append(
                 RoundRecord(
                     round_number=round_num,
-                    spec=candidate_spec,
-                    syntax_result=syntax_result,
-                    constraint_result=constraint_result,
+                    spec=step.spec,
+                    syntax_result=step.syntax_result,
+                    constraint_result=step.constraint_result,
                 )
             )
             return ConvergenceResult(
                 converged=False,
-                status=failure_status,
-                spec=candidate_spec,
+                status=step.status,
+                spec=step.spec,
                 confirmation=None,
                 rounds=rounds,
                 accepted_decisions=accepted,
                 rejected_decisions=rejected,
-                last_errors=last_errors,
+                last_errors=step.last_errors,
             )
 
-        current_spec = candidate_spec
-        if on_spec_ready is not None:
-            on_spec_ready(round_num, candidate_spec, syntax_result)
-
-        # Stage [2]: adversarial critique + mechanical verification gate.
-        prior_summary = (
-            format_prior_decisions_for_critic(accepted, rejected) if (accepted or rejected) else None
-        )
-        gate_passed: list[Finding] = []
-        if critique_mode in ("symbolic", "hybrid") and backend == "dafny":
-            with _stage_ctx(f"round{round_num}_symbolic_critique"):
-                sym_findings, _ = symbolic_critique_and_verify(
-                    candidate_spec,
-                    requirement,
-                    model=stage2_model,
-                    client=symbolic_client if symbolic_client is not None else critique_client,
-                    provider=provider,
-                    prior_decisions_summary=prior_summary,
-                    dafny_bin=dafny_bin,
-                    attack_executor=symbolic_attack_executor,
-                )
-            gate_passed.extend(sym_findings)
-
-        if critique_mode in ("concrete", "hybrid") or backend != "dafny":
-            with _stage_ctx(f"round{round_num}_critique_api_call"):
-                raw_findings = critique_spec(
-                    candidate_spec,
-                    requirement,
-                    model=stage2_model,
-                    client=critique_client,
-                    backend=backend,
-                    provider=provider,
-                    prior_decisions_summary=prior_summary,
-                )
-            with _stage_ctx(f"round{round_num}_verification_gate"):
-                gate_passed.extend(
-                    f for f in (run_finding_verify(candidate_spec, r) for r in raw_findings) if f.gate_passed
-                )
-
-        substantive, skipped = filter_substantive_new_findings(gate_passed, accepted)
+        current_spec = step.spec
+        substantive = step.substantive_findings
+        skipped = step.skipped_findings
 
         # Convergence gate: zero remaining substantive findings -> converged!
-        if not substantive:
+        if step.status == "zero_findings":
             agg_confirmation = ConfirmationResult(all_accepted=True, decisions=list(accepted))
             rounds.append(
                 RoundRecord(
                     round_number=round_num,
-                    spec=candidate_spec,
-                    syntax_result=syntax_result,
-                    constraint_result=constraint_result,
+                    spec=step.spec,
+                    syntax_result=step.syntax_result,
+                    constraint_result=step.constraint_result,
                     findings=[],
                     skipped_findings=skipped,
                     confirmation=agg_confirmation,
@@ -621,7 +731,7 @@ def converge_spec(
             return ConvergenceResult(
                 converged=True,
                 status="converged",
-                spec=candidate_spec,
+                spec=step.spec,
                 confirmation=agg_confirmation,
                 rounds=rounds,
                 accepted_decisions=accepted,
@@ -631,10 +741,10 @@ def converge_spec(
         # Stage [3]: interactive human confirmation with optional feedback on reject.
         with _stage_ctx(f"round{round_num}_confirm"):
             if confirm_round_fn is not None:
-                round_confirmation = confirm_round_fn(candidate_spec, substantive)
+                round_confirmation = confirm_round_fn(step.spec, substantive)
             else:
                 round_confirmation = confirm_findings(
-                    candidate_spec,
+                    step.spec,
                     substantive,
                     ask=ask,
                     log_path=log_path,
@@ -651,9 +761,9 @@ def converge_spec(
         rounds.append(
             RoundRecord(
                 round_number=round_num,
-                spec=candidate_spec,
-                syntax_result=syntax_result,
-                constraint_result=constraint_result,
+                spec=step.spec,
+                syntax_result=step.syntax_result,
+                constraint_result=step.constraint_result,
                 findings=substantive,
                 skipped_findings=skipped,
                 confirmation=round_confirmation,
@@ -665,7 +775,7 @@ def converge_spec(
             return ConvergenceResult(
                 converged=True,
                 status="converged",
-                spec=candidate_spec,
+                spec=step.spec,
                 confirmation=agg_confirmation,
                 rounds=rounds,
                 accepted_decisions=accepted,

@@ -99,16 +99,19 @@ def assemble_dafny(spec: DraftSpec, method_body: str, additional_lemmas: list[di
     return "\n".join(lines)
 
 
-def _generate_candidate(
+def build_implement_request(
     spec: DraftSpec,
-    previous_attempt: str | None,
-    previous_error: str | None,
-    model: str | None,
-    client: Any,
+    *,
+    previous_attempt: str | None = None,
+    previous_error: str | None = None,
+    model: str | None = None,
     provider: str | None = None,
     thinking_budget: int | None = None,
     cached_content: str | None = None,
-) -> tuple[str, list[dict]]:
+    load_dotenv: bool = True,
+    auto_detect_key: bool = True,
+) -> StructuredRequest:
+    """Build the Stage [6] implementation synthesis `StructuredRequest`."""
     config = resolve_stage_config(
         6,
         model=model,
@@ -116,8 +119,8 @@ def _generate_candidate(
         default_model=DEFAULT_MODEL,
         thinking_budget=thinking_budget,
         cached_content=cached_content,
-        load_dotenv=(client is None),
-        auto_detect_key=(client is None),
+        load_dotenv=load_dotenv,
+        auto_detect_key=auto_detect_key,
     )
 
     parts = [f"Spec to implement:\n\n{spec.to_dafny()}"]
@@ -125,7 +128,7 @@ def _generate_candidate(
         parts.append(f"Previous attempt (failed verification):\n\n{previous_attempt}")
         parts.append(f"Verifier output:\n\n{previous_error}")
 
-    request = StructuredRequest(
+    return StructuredRequest(
         system_prompt=SYSTEM_PROMPT,
         user_content="\n\n".join(parts),
         tool_name=IMPLEMENT_TOOL["name"],
@@ -136,6 +139,29 @@ def _generate_candidate(
         provider=config.provider,
         thinking_budget=config.thinking_budget,
         cached_content=config.cached_content,
+    )
+
+
+def _generate_candidate(
+    spec: DraftSpec,
+    previous_attempt: str | None,
+    previous_error: str | None,
+    model: str | None,
+    client: Any,
+    provider: str | None = None,
+    thinking_budget: int | None = None,
+    cached_content: str | None = None,
+) -> tuple[str, list[dict]]:
+    request = build_implement_request(
+        spec,
+        previous_attempt=previous_attempt,
+        previous_error=previous_error,
+        model=model,
+        provider=provider,
+        thinking_budget=thinking_budget,
+        cached_content=cached_content,
+        load_dotenv=(client is None),
+        auto_detect_key=(client is None),
     )
     data = call_structured(request, client=client)
     return data["method_body"], data.get("additional_lemmas", [])

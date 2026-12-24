@@ -54,7 +54,13 @@ from witness.build import (
     parse_primary_signature,
 )
 from witness.contract_bind import check_contract_binding
-from witness.dafny_runner import DEFAULT_DAFNY_PATH, default_dafny_timeout, resolve_dafny_bin
+from witness.dafny_runner import (
+    DEFAULT_DAFNY_PATH,
+    dafny_binary_fingerprint,
+    default_dafny_timeout,
+    resolve_dafny_bin,
+    run_dafny,
+)
 from witness.lock import load_locked_spec
 from witness.sanity_gate import check_anti_cheat, run_dafny_audit
 
@@ -90,6 +96,7 @@ class BundleResult:
     manifest_sha256: str = ""
     proof_certificate_id: str = ""
     functions: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
     error: str | None = None
 
 
@@ -370,6 +377,98 @@ def _detect_state_passing_info(
     return None
 
 
+def _normalize_req_text(text: str) -> str:
+    return " ".join(str(text or "").split())
+
+
+def _check_triage_consistency(
+    triage_data: Any,
+    fn_entries: list[dict[str, Any]],
+    *,
+    allow_triage_drift: bool = False,
+    strict_triage: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Verify `triage.json` matches bundled functions without breaking open formats.
+
+    - Structural drift (unknown `verifiable_core` entry not in exports/initializers,
+      or exported function missing from `verifiable_core[]`) is a hard error by
+      default (`allow_triage_drift=True` downgrades it to warnings).
+    - Requirement text drift (`verifiable_core[].requirement` differing from the
+      manifest function's `requirement`) is a warning by default (`strict_triage=True`
+      upgrades it to errors).
+    """
+    if not isinstance(triage_data, dict):
+        return ["triage.json must be a JSON object"], []
+    raw_core = triage_data.get("verifiable_core", [])
+    if not isinstance(raw_core, list):
+        return ["triage.json verifiable_core must be an array"], []
+
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    exports = [str(fn["name"]) for fn in fn_entries]
+    export_set = set(exports)
+    initializers: set[str] = set()
+    manifest_reqs: dict[str, str] = {}
+    for fn in fn_entries:
+        fname = str(fn["name"])
+        manifest_reqs[fname] = str(fn.get("requirement") or "")
+        inv = fn.get("invocation")
+        if isinstance(inv, dict):
+            init_obj = inv.get("initializer")
+            if isinstance(init_obj, dict) and init_obj.get("method"):
+                initializers.add(str(init_obj["method"]))
+
+    valid_targets = export_set | initializers
+    core_names: list[str] = []
+    core_reqs: dict[str, str] = {}
+    for item in raw_core:
+        if not isinstance(item, dict):
+            continue
+        cname = str(item.get("name") or "").strip()
+        if not cname:
+            continue
+        core_names.append(cname)
+        core_reqs[cname] = str(item.get("requirement") or "")
+
+    structural_msgs: list[str] = []
+    for cname in core_names:
+        if cname not in valid_targets:
+            structural_msgs.append(
+                f"Triage structural drift: verifiable_core entry {cname!r} is not an exported function or initializer "
+                f"(valid: {sorted(valid_targets)})."
+            )
+
+    core_name_set = set(core_names)
+    for exp_name in exports:
+        if exp_name not in core_name_set:
+            structural_msgs.append(
+                f"Triage structural drift: exported function {exp_name!r} is missing from triage.json verifiable_core[]."
+            )
+
+    if allow_triage_drift:
+        warnings.extend(structural_msgs)
+    else:
+        errors.extend(structural_msgs)
+
+    for cname in core_names:
+        if cname not in manifest_reqs:
+            continue
+        t_req = _normalize_req_text(core_reqs.get(cname, ""))
+        m_req = _normalize_req_text(manifest_reqs.get(cname, ""))
+        if t_req and m_req and t_req != m_req:
+            msg = (
+                f"Triage requirement drift for {cname!r}: "
+                f"triage.json has {t_req!r}, while witness-manifest.json has {m_req!r}."
+            )
+            if strict_triage:
+                errors.append(msg)
+            else:
+                warnings.append(msg)
+
+    return errors, warnings
+
+
 def _build_checkers_for_method(
     sig: ExportedSignature,
     returns: list[tuple[str, str]],
@@ -379,9 +478,15 @@ def _build_checkers_for_method(
     include_pre: bool = True,
     include_post: bool = True,
     include_individual: bool = True,
+    independent_individual: bool = True,
     wrap_multi_return_tuple: bool = True,
 ) -> tuple[list[str], dict[str, Any]]:
-    """Synthesize Dafny boolean `pre<Method>` / `post<Method>` function declarations and metadata."""
+    """Synthesize Dafny boolean `pre<Method>` / `post<Method>` function declarations and metadata.
+
+    `post<Method>` encodes `(preconditions) ==> (postconditions)` so when a
+    precondition fails `post<Method>` returns `true` (matching Dafny's `ensures`
+    semantics; hosts wanting the narrower obligation can compute `pre && post`).
+    """
     pascal = "".join(p[:1].upper() + p[1:] for p in sig.python_name.split("_") if p) or sig.method_name
     # Widen top-level `nat` params to `int` inside contract checkers so untrusted
     # host inputs (e.g. negative integers) are explicitly rejected by returning false.
@@ -436,7 +541,7 @@ def _build_checkers_for_method(
 
     pre_clause_names: list[str | None] = []
     if include_individual and requires:
-        if len(requires) == 1 and pre_name is not None:
+        if len(requires) == 1 and pre_name is not None and not nat_guards:
             pre_clause_names.append(_dafny_jvm_ident(pre_name))
         else:
             for idx, clause in enumerate(requires):
@@ -449,8 +554,11 @@ def _build_checkers_for_method(
 
     if post_name is not None:
         post_terms = ret_nat_guards + [f"({c})" for c in ensures]
-        full_post_terms = pre_terms + post_terms if pre_terms else post_terms
-        post_expr = " && ".join(full_post_terms) if full_post_terms else "true"
+        post_body = " && ".join(post_terms) if post_terms else "true"
+        if pre_terms:
+            post_expr = f"({pre_expr}) ==> ({post_body})"
+        else:
+            post_expr = post_body
         decls.append(f"function {post_name}({post_param_sig}): bool\n{{\n  {body_prefix}{post_expr}\n}}")
 
     post_clause_names: list[str | None] = []
@@ -461,10 +569,18 @@ def _build_checkers_for_method(
             for idx, clause in enumerate(ensures):
                 cname = f"post{pascal}{idx}"
                 post_clause_names.append(_dafny_jvm_ident(cname))
-                # Guard each later postcondition with earlier postconditions so
-                # sequence/array bounds (e.g. `|shares| == numRecipients`) hold.
-                terms = pre_terms + ret_nat_guards + [f"({c})" for c in ensures[: idx + 1]]
-                expr = " && ".join(terms)
+                clause_terms = ret_nat_guards + [f"({clause})"]
+                clause_body = " && ".join(clause_terms)
+                if independent_individual:
+                    guard_terms = list(pre_terms)
+                else:
+                    # Guard each later postcondition with earlier postconditions when
+                    # needed so sequence bounds (e.g. `|shares| == numRecipients`) hold.
+                    guard_terms = pre_terms + ret_nat_guards + [f"({c})" for c in ensures[:idx]]
+                if guard_terms:
+                    expr = f"({' && '.join(guard_terms)}) ==> ({clause_body})"
+                else:
+                    expr = clause_body
                 decls.append(f"function {cname}({post_param_sig}): bool\n{{\n  {body_prefix}{expr}\n}}")
     else:
         post_clause_names = [None for _ in ensures]
@@ -476,6 +592,150 @@ def _build_checkers_for_method(
         "postconditions": [{"text": txt, "check_method": cm} for txt, cm in zip(ensures, post_clause_names)],
     }
     return decls, meta
+
+
+def _equivalence_lemmas_for_method(
+    sig: ExportedSignature,
+    returns: list[tuple[str, str]],
+    meta: dict[str, Any],
+    *,
+    independent_individual: bool,
+    wrap_multi_return_tuple: bool,
+) -> list[str]:
+    """Build Dafny ghost lemmas proving compiled `pre*`/`post*` checkers are
+    logically equivalent to every printed precondition/postcondition in `meta`."""
+    pascal = "".join(p[:1].upper() + p[1:] for p in sig.python_name.split("_") if p) or sig.method_name
+    widened_params: list[str] = []
+    nat_guards: list[str] = []
+    for pname, ptype in sig.params:
+        pt = ptype.strip()
+        if pt == "nat":
+            widened_params.append(f"{pname}: int")
+            nat_guards.append(f"({pname} >= 0)")
+        else:
+            widened_params.append(f"{pname}: {pt}")
+    param_sig = ", ".join(widened_params)
+    param_names = [pname for pname, _ in sig.params]
+
+    printed_reqs = [str(c["text"]) for c in meta.get("preconditions", [])]
+    printed_enss = [str(c["text"]) for c in meta.get("postconditions", [])]
+    pre_terms = nat_guards + [f"({c})" for c in printed_reqs]
+    pre_expr = " && ".join(pre_terms) if pre_terms else "true"
+
+    lemmas: list[str] = []
+    if meta.get("pre_check_method"):
+        pre_name = f"pre{pascal}"
+        lemmas.append(
+            f"lemma WitnessVerifyPre_{pascal}({param_sig})\n"
+            f"  ensures {pre_name}({', '.join(param_names)}) <==> ({pre_expr})\n"
+            "{}"
+        )
+
+    if meta.get("post_check_method") and returns:
+        widened_rets: list[str] = []
+        ret_nat_guards: list[str] = []
+        for rname, rtype in returns:
+            rt = rtype.strip()
+            if rt == "nat":
+                widened_rets.append(f"{rname}: int")
+                ret_nat_guards.append(f"({rname} >= 0)")
+            else:
+                widened_rets.append(f"{rname}: {rt}")
+        if len(returns) > 1 and wrap_multi_return_tuple:
+            used_names = {p for p, _ in sig.params} | {r for r, _ in returns}
+            res_param = "witnessResult"
+            if res_param in used_names:
+                idx_suffix = 0
+                while f"witnessResult{idx_suffix}" in used_names:
+                    idx_suffix += 1
+                res_param = f"witnessResult{idx_suffix}"
+            widened_tuple_types = ["int" if rt.strip() == "nat" else rt.strip() for _, rt in returns]
+            post_param_sig = ", ".join(widened_params + [f"{res_param}: ({', '.join(widened_tuple_types)})"])
+            post_args = param_names + [res_param]
+            bindings = "\n    ".join(
+                f"var {rname} := {res_param}.{idx};" for idx, (rname, _) in enumerate(returns)
+            )
+            binding_prefix = f"{bindings}\n    " if bindings else ""
+        else:
+            post_param_sig = ", ".join(widened_params + widened_rets)
+            post_args = param_names + [rname for rname, _ in returns]
+            binding_prefix = ""
+
+        post_name = f"post{pascal}"
+        post_terms = ret_nat_guards + [f"({c})" for c in printed_enss]
+        post_body = " && ".join(post_terms) if post_terms else "true"
+        expected_post = f"({pre_expr}) ==> ({post_body})" if pre_terms else post_body
+        lemmas.append(
+            f"lemma WitnessVerifyPost_{pascal}({post_param_sig})\n"
+            f"  ensures {post_name}({', '.join(post_args)}) <==> (\n"
+            f"    {binding_prefix}{expected_post}\n"
+            f"  )\n"
+            "{}"
+        )
+
+        # Also prove each individual `post<Method><i>` matches its printed clause
+        post_clauses = meta.get("postconditions", [])
+        if len(post_clauses) > 1:
+            for idx, clause_obj in enumerate(post_clauses):
+                if not clause_obj.get("check_method"):
+                    continue
+                cname = f"post{pascal}{idx}"
+                c_body = " && ".join(ret_nat_guards + [f"({clause_obj['text']})"])
+                if independent_individual:
+                    g_terms = list(pre_terms)
+                else:
+                    g_terms = pre_terms + ret_nat_guards + [f"({c['text']})" for c in post_clauses[:idx]]
+                expected_c = f"({' && '.join(g_terms)}) ==> ({c_body})" if g_terms else c_body
+                lemmas.append(
+                    f"lemma WitnessVerifyPostClause_{pascal}_{idx}({post_param_sig})\n"
+                    f"  ensures {cname}({', '.join(post_args)}) <==> (\n"
+                    f"    {binding_prefix}{expected_c}\n"
+                    f"  )\n"
+                    "{}"
+                )
+
+    return lemmas
+
+
+def _verify_checkers_encode_contracts(
+    src_with_checkers: str,
+    *,
+    binary: Path | str,
+    verify_path: Path,
+    sig: ExportedSignature,
+    returns: list[tuple[str, str]],
+    meta: dict[str, Any],
+    independent_individual: bool,
+    wrap_multi_return_tuple: bool,
+    state_info: _StatePassingInfo | None = None,
+    init_meta: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Run `dafny verify` with temporary ghost lemmas checking `pre*`/`post*` equivalence."""
+    lemmas = _equivalence_lemmas_for_method(
+        sig,
+        returns,
+        meta,
+        independent_individual=independent_individual,
+        wrap_multi_return_tuple=wrap_multi_return_tuple,
+    )
+    if state_info is not None and init_meta is not None:
+        lemmas.extend(
+            _equivalence_lemmas_for_method(
+                state_info.init_sig,
+                state_info.init_returns,
+                init_meta,
+                independent_individual=independent_individual,
+                wrap_multi_return_tuple=wrap_multi_return_tuple,
+            )
+        )
+    if not lemmas:
+        return True, ""
+
+    verify_path.write_text(src_with_checkers.rstrip() + "\n\n" + "\n\n".join(lemmas) + "\n")
+    proc = run_dafny("verify", [str(verify_path)], dafny_bin=binary)
+    if proc.returncode == 0 and not proc.timed_out:
+        return True, ""
+    return False, proc.combined.strip()
 
 
 def _build_contract_checkers_source(
@@ -651,6 +911,140 @@ def _parse_class_constant_pool(class_bytes: bytes) -> tuple[set[str], set[tuple[
                 if owner and mname:
                     members.add((owner, mname))
     return classes, members
+
+
+def _parse_class_declared_methods(class_bytes: bytes) -> set[str]:
+    """Return declared method names from a JVM ClassFile (JVMS §4.1 / §4.6)."""
+    if len(class_bytes) < 10 or class_bytes[:4] != b"\xCA\xFE\xBA\xBE":
+        raise ValueError("Invalid JVM class header")
+    cp_count = struct.unpack_from(">H", class_bytes, 8)[0]
+    pos = 10
+    cp: list[Any] = [None] * cp_count
+    idx = 1
+    while idx < cp_count:
+        tag = class_bytes[pos]
+        pos += 1
+        if tag == 1:
+            length = struct.unpack_from(">H", class_bytes, pos)[0]
+            pos += 2
+            cp[idx] = ("utf8", class_bytes[pos : pos + length].decode("utf-8", errors="replace"))
+            pos += length
+            idx += 1
+        elif tag in (3, 4):
+            pos += 4
+            idx += 1
+        elif tag in (5, 6):
+            pos += 8
+            idx += 2
+        elif tag in (7, 8, 16, 19, 20):
+            pos += 2
+            idx += 1
+        elif tag in (9, 10, 11, 12, 17, 18):
+            pos += 4
+            idx += 1
+        elif tag == 15:
+            pos += 3
+            idx += 1
+        else:
+            raise ValueError(f"Unsupported constant pool tag {tag} at offset {pos - 1}")
+
+    def _utf8(entry_idx: int) -> str:
+        item = cp[entry_idx] if 0 < entry_idx < cp_count else None
+        if isinstance(item, tuple) and item[0] == "utf8":
+            return item[1]
+        return ""
+
+    # access_flags (2), this_class (2), super_class (2), interfaces_count (2)
+    pos += 6
+    iface_count = struct.unpack_from(">H", class_bytes, pos)[0]
+    pos += 2 + 2 * iface_count
+
+    fields_count = struct.unpack_from(">H", class_bytes, pos)[0]
+    pos += 2
+    for _ in range(fields_count):
+        pos += 6  # access_flags, name_index, descriptor_index
+        attr_count = struct.unpack_from(">H", class_bytes, pos)[0]
+        pos += 2
+        for _ in range(attr_count):
+            pos += 2  # attribute_name_index
+            attr_len = struct.unpack_from(">I", class_bytes, pos)[0]
+            pos += 4 + attr_len
+
+    methods_count = struct.unpack_from(">H", class_bytes, pos)[0]
+    pos += 2
+    declared: set[str] = set()
+    for _ in range(methods_count):
+        _flags, name_idx, _desc_idx = struct.unpack_from(">HHH", class_bytes, pos)
+        pos += 6
+        mname = _utf8(name_idx)
+        if mname:
+            declared.add(mname)
+        attr_count = struct.unpack_from(">H", class_bytes, pos)[0]
+        pos += 2
+        for _ in range(attr_count):
+            pos += 2
+            attr_len = struct.unpack_from(">I", class_bytes, pos)[0]
+            pos += 4 + attr_len
+    return declared
+
+
+def _verify_jar_contract_methods(jar_path: Path, manifest: dict[str, Any]) -> list[str]:
+    """Confirm every declared `check_method` in `witness-manifest.json` exists in `code.jar`."""
+    errors: list[str] = []
+    methods_by_class: dict[str, set[str]] = {}
+    with zipfile.ZipFile(jar_path, "r") as zf:
+        for info in zf.infolist():
+            if not info.filename.endswith(".class"):
+                continue
+            cls_dotted = info.filename[:-6].replace("/", ".")
+            try:
+                methods_by_class[cls_dotted] = _parse_class_declared_methods(zf.read(info.filename))
+            except ValueError as exc:
+                errors.append(f"{info.filename}: could not parse JVM methods ({exc})")
+
+    for fn in manifest.get("functions", []):
+        if not isinstance(fn, dict):
+            continue
+        fname = fn.get("name", "<unknown>")
+        inv = fn.get("invocation") or {}
+        cls_name = str(inv.get("class") or "")
+        contracts = fn.get("contracts") or {}
+        declared = methods_by_class.get(cls_name)
+        if declared is None:
+            errors.append(f"Function {fname}: invocation.class {cls_name!r} missing from {jar_path.name}")
+            continue
+
+        expected_methods: list[tuple[str, str]] = []
+        if contracts.get("pre_check_method"):
+            expected_methods.append(("contracts.pre_check_method", str(contracts["pre_check_method"])))
+        if contracts.get("post_check_method"):
+            expected_methods.append(("contracts.post_check_method", str(contracts["post_check_method"])))
+        for idx, pc in enumerate(contracts.get("preconditions") or []):
+            if isinstance(pc, dict) and pc.get("check_method"):
+                expected_methods.append((f"contracts.preconditions[{idx}].check_method", str(pc["check_method"])))
+        for idx, po in enumerate(contracts.get("postconditions") or []):
+            if isinstance(po, dict) and po.get("check_method"):
+                expected_methods.append((f"contracts.postconditions[{idx}].check_method", str(po["check_method"])))
+
+        for field_label, method_name in expected_methods:
+            if method_name not in declared:
+                errors.append(
+                    f"Function {fname}: {field_label}={method_name!r} not found in {cls_name}"
+                )
+
+        init_obj = inv.get("initializer")
+        if isinstance(init_obj, dict):
+            init_cls = str(init_obj.get("class") or cls_name)
+            init_declared = methods_by_class.get(init_cls)
+            if init_declared is None:
+                errors.append(f"Function {fname}: initializer.class {init_cls!r} missing from {jar_path.name}")
+            else:
+                for k in ("pre_check_method", "post_check_method"):
+                    if init_obj.get(k) and str(init_obj[k]) not in init_declared:
+                        errors.append(
+                            f"Function {fname}: initializer.{k}={init_obj[k]!r} not found in {init_cls}"
+                        )
+    return errors
 
 
 def scan_jar_bytecode(jar_path: Path) -> dict[str, Any]:
@@ -911,22 +1305,126 @@ def _sign_bundle(
     if triage_sha256 is not None:
         subjects.append({"name": "triage.json", "digest": {"sha256": triage_sha256}})
 
+    predicate: dict[str, Any] = {
+        "format_version": BUNDLE_FORMAT_VERSION,
+        "runtime": manifest_obj.get("runtime", "jvm"),
+        "bundle_name": manifest_obj["bundle_name"],
+        "bundle_version": manifest_obj["bundle_version"],
+        "witness_version": manifest_obj["witness_version"],
+        "proof_certificate_id": manifest_obj["proof_certificate_id"],
+        "spec_hash": manifest_obj["spec_hash"],
+        "exports": manifest_obj["exports"],
+        "attestations": manifest_obj["attestations"],
+    }
+    if "trusted_computing_base" in manifest_obj:
+        predicate["trusted_computing_base"] = manifest_obj["trusted_computing_base"]
+
     return _sign_in_toto_dsse(
         signing_key_path,
         subjects=subjects,
         predicate_type=WITNESS_PREDICATE_TYPE,
-        predicate={
-            "format_version": BUNDLE_FORMAT_VERSION,
-            "runtime": manifest_obj.get("runtime", "jvm"),
-            "bundle_name": manifest_obj["bundle_name"],
-            "bundle_version": manifest_obj["bundle_version"],
-            "witness_version": manifest_obj["witness_version"],
-            "proof_certificate_id": manifest_obj["proof_certificate_id"],
-            "spec_hash": manifest_obj["spec_hash"],
-            "exports": manifest_obj["exports"],
-            "attestations": manifest_obj["attestations"],
-        },
+        predicate=predicate,
     )
+
+
+def build_tcb_metadata(
+    *,
+    target_runtime: str,
+    toolchain_info: dict[str, Any],
+    dafny_bin: Path | str | None = None,
+    gates_enforced: list[str],
+    spec_lock_status: str | None = None,
+    has_c_abi: bool = False,
+) -> dict[str, Any]:
+    """Build structured Trusted Computing Base (TCB) metadata for manifests & attestations."""
+    gates = list(gates_enforced)
+    if spec_lock_status == "locked" and "contract_bind_locked_spec" not in gates:
+        gates.append("contract_bind_locked_spec")
+    elif spec_lock_status == "inline" and "inline_contract_only" not in gates:
+        gates.append("inline_contract_only")
+
+    if target_runtime in ("jvm", "dotnet", "py"):
+        integer_boundary: dict[str, Any] = {
+            "model": "arbitrary_precision",
+            "width_bits": None,
+            "overflow_behavior": "unbounded",
+            "nat_input_check": "contract_checker" if target_runtime in ("jvm", "dotnet") else "dafny_runtime",
+        }
+    elif target_runtime in ("js", "ts"):
+        integer_boundary = {
+            "model": "checked_safe_integer_53bit",
+            "width_bits": 53,
+            "overflow_behavior": "trap_range_error",
+            "nat_input_check": "runtime_range_error",
+        }
+    elif target_runtime == "go":
+        integer_boundary = {
+            "model": "checked_signed_64bit",
+            "width_bits": 64,
+            "overflow_behavior": "trap_panic",
+            "nat_input_check": "runtime_panic",
+        }
+    elif target_runtime == "cs":
+        integer_boundary = {
+            "model": "checked_signed_64bit",
+            "width_bits": 64,
+            "overflow_behavior": "trap_overflow_exception",
+            "nat_input_check": "runtime_argument_out_of_range_exception",
+        }
+    elif target_runtime == "java":
+        integer_boundary = {
+            "model": "checked_signed_64bit",
+            "width_bits": 64,
+            "overflow_behavior": "trap_arithmetic_exception",
+            "nat_input_check": "runtime_illegal_argument_exception",
+        }
+    elif target_runtime == "rs":
+        integer_boundary = {
+            "model": "checked_signed_64bit",
+            "width_bits": 64,
+            "overflow_behavior": "trap_panic_or_c_abort" if has_c_abi else "trap_panic",
+            "nat_input_check": "runtime_panic_or_c_abort" if has_c_abi else "runtime_panic",
+        }
+    else:
+        integer_boundary = {
+            "model": "unknown",
+            "width_bits": None,
+            "overflow_behavior": "unspecified",
+            "nat_input_check": "unspecified",
+        }
+
+    shims_map: dict[str, list[str]] = {
+        "jvm": ["dafny_java_runtime_bundled"],
+        "dotnet": ["dafny_cs_runtime_bundled"],
+        "py": ["witness_py_wrapper", "dafny_python_runtime_bundled"],
+        "js": ["witness_bigint_euclidean_shim", "witness_js_checked_safe_int_wrapper"],
+        "ts": ["witness_bigint_euclidean_shim", "witness_js_checked_safe_int_wrapper"],
+        "go": ["witness_go_checked_int64_wrapper", "dafny_go_runtime_bundled"],
+        "cs": ["witness_cs_checked_int64_wrapper", "dafny_cs_runtime_bundled"],
+        "rs": (
+            ["witness_rs_checked_i64_wrapper", "witness_c_abi_abort_wrapper", "dafny_rust_runtime_bundled"]
+            if has_c_abi
+            else ["witness_rs_checked_i64_wrapper", "dafny_rust_runtime_bundled"]
+        ),
+        "java": ["witness_java_exact_long_wrapper", "dafny_java_runtime_bundled"],
+    }
+
+    return {
+        "schema_version": "1",
+        "verifier": {
+            "name": "dafny",
+            "version": toolchain_info["dafny"],
+            "solver": "z3",
+            "solver_version": toolchain_info["z3"],
+            "toolchain_lock_sha256": toolchain_info["toolchain_hash"],
+            "binary_fingerprint": dafny_binary_fingerprint(dafny_bin),
+        },
+        "gates_enforced": gates,
+        "target_runtime": target_runtime,
+        "integer_boundary": integer_boundary,
+        "wrapper_shims": shims_map.get(target_runtime, []),
+        "not_in_tcb": ["llm_drafting", "llm_critique", "llm_proof_synthesis"],
+    }
 
 
 def _verify_dsse_signature(
@@ -1015,12 +1513,45 @@ def _verify_ed25519_signature(
     )
 
 
+def _check_signing_key_hygiene(key_path: Path, *output_dirs: Path) -> tuple[str | None, list[str]]:
+    """Refuse private keys inside bundle/output directories and warn on risky locations/modes."""
+    resolved_key = key_path.resolve()
+    for out_dir in output_dirs:
+        resolved_out = out_dir.resolve()
+        try:
+            resolved_key.relative_to(resolved_out)
+            return (
+                f"Signing key hygiene refused: private key {resolved_key} resides inside "
+                f"distributable/output directory {resolved_out}. Move the key outside {resolved_out}.",
+                [],
+            )
+        except ValueError:
+            pass
+
+    warnings: list[str] = []
+    if any(part.lower() == "dist" for part in resolved_key.parts):
+        warnings.append(
+            f"Signing key {resolved_key} lives under a 'dist' directory; store private keys outside distribution trees."
+        )
+    try:
+        mode = key_path.stat().st_mode & 0o777
+        if mode & 0o077:
+            warnings.append(
+                f"Signing key {resolved_key} has permissive file mode {oct(mode)} "
+                "(group/other accessible); recommend `chmod 600`."
+            )
+    except OSError:
+        pass
+    return None, warnings
+
+
 def attest_build_result(
     build_result: BuildResult,
     *,
     dfy_path: str | Path,
     signing_key: str | Path,
     toolchain_lock: Path = DEFAULT_TOOLCHAIN_LOCK,
+    dafny_bin: str | Path | None = None,
 ) -> Path:
     """Emit a Sigstore Bundle v0.3 provenance attestation for any `witness build` target."""
     if not build_result.success:
@@ -1037,6 +1568,9 @@ def attest_build_result(
     else:
         base_dir = build_result.out_dir.resolve()
         att_path = base_dir / f"{snake}.{build_result.target}.sigstore.json"
+    key_err, _ = _check_signing_key_hygiene(key_path, base_dir, build_result.out_dir.resolve())
+    if key_err:
+        raise ValueError(key_err)
 
     file_set: set[Path] = set()
     for art in build_result.artifacts:
@@ -1092,6 +1626,19 @@ def attest_build_result(
         f"{spec_hash}:{impl_hash}:{toolchain_info['toolchain_hash']}:{artifacts_digest}".encode("utf-8")
     )
 
+    has_c_abi = (
+        build_result.target == "rs"
+        and build_result.types_path is not None
+        and build_result.types_path.suffix == ".h"
+    )
+    tcb_meta = build_tcb_metadata(
+        target_runtime=build_result.target,
+        toolchain_info=toolchain_info,
+        dafny_bin=dafny_bin,
+        gates_enforced=["anti_cheat_syntax_scan", "dafny_audit_fail_closed"],
+        spec_lock_status=spec_lock_status,
+        has_c_abi=has_c_abi,
+    )
     predicate = {
         "format_version": BUNDLE_FORMAT_VERSION,
         "witness_version": _witness_version(),
@@ -1105,6 +1652,7 @@ def attest_build_result(
         "impl_hash": impl_hash,
         "proof_certificate_id": proof_cert_id,
         "toolchain": toolchain_info,
+        "trusted_computing_base": tcb_meta,
         **audit_meta,
     }
     sig_obj = _sign_in_toto_dsse(
@@ -1230,13 +1778,14 @@ def _translate_unit_with_checkers(
     """
     raw_source = dfy_path.read_text()
     strategies = [
-        (True, True, True),
-        (True, True, False),
-        (True, False, False),
-        (False, False, False),
+        (True, True, True, True),
+        (True, True, True, False),
+        (True, True, False, False),
+        (True, False, False, False),
+        (False, False, False, False),
     ]
     last_err = ""
-    for inc_pre, inc_post, inc_indiv in strategies:
+    for inc_pre, inc_post, inc_indiv, indep_indiv in strategies:
         if not inc_pre and not inc_post and not inc_indiv:
             src_to_compile = raw_source
             meta = {
@@ -1257,6 +1806,7 @@ def _translate_unit_with_checkers(
                 include_pre=inc_pre,
                 include_post=inc_post,
                 include_individual=inc_indiv,
+                independent_individual=indep_indiv,
                 wrap_multi_return_tuple=wrap_multi_return_tuple,
             )
             init_meta = None
@@ -1269,6 +1819,7 @@ def _translate_unit_with_checkers(
                     include_pre=inc_pre,
                     include_post=inc_post,
                     include_individual=False,
+                    independent_individual=True,
                     wrap_multi_return_tuple=wrap_multi_return_tuple,
                 )
                 decls.extend(init_decls)
@@ -1298,6 +1849,21 @@ def _translate_unit_with_checkers(
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=default_dafny_timeout())
         if proc.returncode == 0:
             if target_backend == "java" or (tmp_out.parent / f"{tmp_out.name}.cs").exists():
+                if inc_pre or inc_post:
+                    eq_ok, eq_err = _verify_checkers_encode_contracts(
+                        src_to_compile,
+                        binary=binary,
+                        verify_path=tmp_out.parent / f"{tmp_out.name}_verify_eq.dfy",
+                        sig=sig,
+                        returns=returns,
+                        meta=meta,
+                        independent_individual=indep_indiv,
+                        wrap_multi_return_tuple=wrap_multi_return_tuple,
+                        state_info=state_info,
+                        init_meta=init_meta,
+                    )
+                    if not eq_ok:
+                        return False, {}, None, f"Contract checker equivalence check failed:\n{eq_err}"
                 return True, meta, init_meta, ""
         last_err = (proc.stdout + "\n" + proc.stderr).strip()
 
@@ -1353,6 +1919,8 @@ def build_jvm_bundle(
     triage_path: str | Path | None = None,
     require_locked_specs: bool = False,
     mutation_check: bool = False,
+    allow_triage_drift: bool = False,
+    strict_triage: bool = False,
     dafny_bin: str | Path | None = None,
     toolchain_lock: Path = DEFAULT_TOOLCHAIN_LOCK,
 ) -> BundleResult:
@@ -1366,6 +1934,7 @@ def build_jvm_bundle(
         if not p.exists():
             return BundleResult(success=False, bundle_dir=resolved_out, error=f"Dafny file not found: {p}")
 
+    key_warnings: list[str] = []
     if not allow_unsigned:
         if signing_key is None:
             return BundleResult(
@@ -1376,16 +1945,24 @@ def build_jvm_bundle(
         key_path = Path(signing_key)
         if not key_path.exists():
             return BundleResult(success=False, bundle_dir=resolved_out, error=f"Signing key not found: {key_path}")
+        key_err, key_warnings = _check_signing_key_hygiene(key_path, resolved_out)
+        if key_err:
+            return BundleResult(success=False, bundle_dir=resolved_out, error=key_err)
     else:
         key_path = Path(signing_key) if signing_key is not None else None
+        if key_path is not None and key_path.exists():
+            key_err, key_warnings = _check_signing_key_hygiene(key_path, resolved_out)
+            if key_err:
+                return BundleResult(success=False, bundle_dir=resolved_out, error=key_err)
 
     triage_src: Path | None = None
+    triage_data: Any = None
     if triage_path is not None:
         triage_src = Path(triage_path)
         if not triage_src.exists():
             return BundleResult(success=False, bundle_dir=resolved_out, error=f"Triage file not found: {triage_src}")
         try:
-            json.loads(triage_src.read_text())
+            triage_data = json.loads(triage_src.read_text())
         except json.JSONDecodeError as exc:
             return BundleResult(success=False, bundle_dir=resolved_out, error=f"Invalid triage JSON {triage_src}: {exc}")
 
@@ -1422,7 +1999,6 @@ def build_jvm_bundle(
                     bundle_dir=resolved_out,
                     error="Anti-cheat gate refused bundle:\n" + "\n".join(ac.format_errors()),
                 )
-
             aud = run_dafny_audit(dfy_path, dafny_bin=binary)
             if not aud.passed:
                 return BundleResult(
@@ -1716,18 +2292,51 @@ def build_jvm_bundle(
         runtime_classes = int(attestations.pop("runtime_classes", 0))
         out_triage_path: Path | None = None
         triage_sha256: str | None = None
+        triage_warnings: list[str] = []
         if triage_src is not None:
+            triage_errs, triage_warnings = _check_triage_consistency(
+                triage_data,
+                fn_entries,
+                allow_triage_drift=allow_triage_drift,
+                strict_triage=strict_triage,
+            )
+            if triage_errs:
+                return BundleResult(
+                    success=False,
+                    bundle_dir=resolved_out,
+                    warnings=key_warnings + triage_warnings,
+                    error="Triage drift check failed:\n" + "\n".join(triage_errs),
+                )
             out_triage_path = resolved_out / "triage.json"
             shutil.copy2(triage_src, out_triage_path)
             triage_sha256 = _sha256_file(out_triage_path)
 
         exports = [fn["name"] for fn in fn_entries]
+        jvm_lock_status = (
+            "locked" if all(fn["spec_lock_status"] == "locked" for fn in fn_entries)
+            else ("mixed" if any(fn["spec_lock_status"] == "locked" for fn in fn_entries) else "inline")
+        )
+        jvm_gates = [
+            "anti_cheat_syntax_scan",
+            "dafny_audit_fail_closed",
+            "contract_checker_equivalence_proof",
+            "jvm_bytecode_constant_pool_scan",
+        ]
+        if any(fn["spec_lock_status"] == "locked" for fn in fn_entries):
+            jvm_gates.append("contract_bind_locked_spec")
         manifest_obj = {
             "format_version": BUNDLE_FORMAT_VERSION,
             "bundle_name": bundle_name,
             "bundle_version": bundle_version,
             "witness_version": witness_ver,
             "toolchain": toolchain_info,
+            "trusted_computing_base": build_tcb_metadata(
+                target_runtime="jvm",
+                toolchain_info=toolchain_info,
+                dafny_bin=binary,
+                gates_enforced=jvm_gates,
+                spec_lock_status=jvm_lock_status if jvm_lock_status != "mixed" else None,
+            ),
             "code_jar": {
                 "filename": "code.jar",
                 "sha256": code_jar_sha256,
@@ -1777,6 +2386,7 @@ def build_jvm_bundle(
             manifest_sha256=manifest_sha256,
             proof_certificate_id=proof_cert_id,
             functions=exports,
+            warnings=key_warnings + triage_warnings,
         )
 
 
@@ -2141,6 +2751,8 @@ def build_dotnet_bundle(
     triage_path: str | Path | None = None,
     require_locked_specs: bool = False,
     mutation_check: bool = False,
+    allow_triage_drift: bool = False,
+    strict_triage: bool = False,
     dafny_bin: str | Path | None = None,
     toolchain_lock: Path = DEFAULT_TOOLCHAIN_LOCK,
 ) -> BundleResult:
@@ -2154,6 +2766,7 @@ def build_dotnet_bundle(
         if not p.exists():
             return BundleResult(success=False, runtime="dotnet", bundle_dir=resolved_out, error=f"Dafny file not found: {p}")
 
+    key_warnings: list[str] = []
     if not allow_unsigned:
         if signing_key is None:
             return BundleResult(
@@ -2165,16 +2778,24 @@ def build_dotnet_bundle(
         key_path = Path(signing_key)
         if not key_path.exists():
             return BundleResult(success=False, runtime="dotnet", bundle_dir=resolved_out, error=f"Signing key not found: {key_path}")
+        key_err, key_warnings = _check_signing_key_hygiene(key_path, resolved_out)
+        if key_err:
+            return BundleResult(success=False, runtime="dotnet", bundle_dir=resolved_out, error=key_err)
     else:
         key_path = Path(signing_key) if signing_key is not None else None
+        if key_path is not None and key_path.exists():
+            key_err, key_warnings = _check_signing_key_hygiene(key_path, resolved_out)
+            if key_err:
+                return BundleResult(success=False, runtime="dotnet", bundle_dir=resolved_out, error=key_err)
 
     triage_src: Path | None = None
+    triage_data: Any = None
     if triage_path is not None:
         triage_src = Path(triage_path)
         if not triage_src.exists():
             return BundleResult(success=False, runtime="dotnet", bundle_dir=resolved_out, error=f"Triage file not found: {triage_src}")
         try:
-            json.loads(triage_src.read_text())
+            triage_data = json.loads(triage_src.read_text())
         except json.JSONDecodeError as exc:
             return BundleResult(success=False, runtime="dotnet", bundle_dir=resolved_out, error=f"Invalid triage JSON {triage_src}: {exc}")
 
@@ -2220,7 +2841,6 @@ def build_dotnet_bundle(
                     bundle_dir=resolved_out,
                     error="Anti-cheat gate refused bundle:\n" + "\n".join(ac.format_errors()),
                 )
-
             aud = run_dafny_audit(dfy_path, dafny_bin=binary)
             if not aud.passed:
                 return BundleResult(
@@ -2525,12 +3145,39 @@ def build_dotnet_bundle(
         runtime_types = int(attestations.pop("runtime_types", 0))
         out_triage_path: Path | None = None
         triage_sha256: str | None = None
+        triage_warnings: list[str] = []
         if triage_src is not None:
+            triage_errs, triage_warnings = _check_triage_consistency(
+                triage_data,
+                fn_entries,
+                allow_triage_drift=allow_triage_drift,
+                strict_triage=strict_triage,
+            )
+            if triage_errs:
+                return BundleResult(
+                    success=False,
+                    runtime="dotnet",
+                    bundle_dir=resolved_out,
+                    warnings=key_warnings + triage_warnings,
+                    error="Triage drift check failed:\n" + "\n".join(triage_errs),
+                )
             out_triage_path = resolved_out / "triage.json"
             shutil.copy2(triage_src, out_triage_path)
             triage_sha256 = _sha256_file(out_triage_path)
 
         exports = [fn["name"] for fn in fn_entries]
+        dotnet_lock_status = (
+            "locked" if all(fn["spec_lock_status"] == "locked" for fn in fn_entries)
+            else ("mixed" if any(fn["spec_lock_status"] == "locked" for fn in fn_entries) else "inline")
+        )
+        dotnet_gates = [
+            "anti_cheat_syntax_scan",
+            "dafny_audit_fail_closed",
+            "contract_checker_equivalence_proof",
+            "ecma335_cli_metadata_scan",
+        ]
+        if any(fn["spec_lock_status"] == "locked" for fn in fn_entries):
+            dotnet_gates.append("contract_bind_locked_spec")
         manifest_obj = {
             "format_version": BUNDLE_FORMAT_VERSION,
             "runtime": "dotnet",
@@ -2538,6 +3185,13 @@ def build_dotnet_bundle(
             "bundle_version": bundle_version,
             "witness_version": witness_ver,
             "toolchain": toolchain_info,
+            "trusted_computing_base": build_tcb_metadata(
+                target_runtime="dotnet",
+                toolchain_info=toolchain_info,
+                dafny_bin=binary,
+                gates_enforced=dotnet_gates,
+                spec_lock_status=dotnet_lock_status if dotnet_lock_status != "mixed" else None,
+            ),
             "code_dll": {
                 "filename": "code.dll",
                 "sha256": code_dll_sha256,
@@ -2588,6 +3242,7 @@ def build_dotnet_bundle(
             manifest_sha256=manifest_sha256,
             proof_certificate_id=proof_cert_id,
             functions=exports,
+            warnings=key_warnings + triage_warnings,
         )
 
 
@@ -2596,6 +3251,8 @@ def verify_bundle(
     *,
     public_key: str | Path | None = None,
     allow_unsigned: bool = False,
+    allow_triage_drift: bool = False,
+    strict_triage: bool = False,
 ) -> BundleVerifyResult:
     """Verify a Witness JVM or .NET bundle's manifest, hashes, purity scan, and Sigstore signature."""
     root = Path(bundle_dir)
@@ -2639,6 +3296,29 @@ def verify_bundle(
         attestations.pop("runtime_classes", None)
     if attestations["violations"]:
         errors.extend(attestations["violations"])
+
+    if not is_dotnet:
+        errors.extend(_verify_jar_contract_methods(code_path, manifest))
+
+    triage_rel = manifest.get("triage_file")
+    if triage_rel:
+        triage_path = root / str(triage_rel)
+        if not triage_path.exists():
+            errors.append(f"Missing triage file declared in manifest: {triage_path}")
+        else:
+            try:
+                triage_obj = json.loads(triage_path.read_text())
+            except json.JSONDecodeError as exc:
+                errors.append(f"Invalid {triage_rel} JSON: {exc}")
+            else:
+                t_errs, t_warns = _check_triage_consistency(
+                    triage_obj,
+                    manifest.get("functions", []),
+                    allow_triage_drift=allow_triage_drift,
+                    strict_triage=strict_triage,
+                )
+                errors.extend(t_errs)
+                warnings.extend(t_warns)
 
     if not sig_path.exists():
         if not allow_unsigned:
@@ -2731,6 +3411,14 @@ def verify_jvm_bundle(
     *,
     public_key: str | Path | None = None,
     allow_unsigned: bool = False,
+    allow_triage_drift: bool = False,
+    strict_triage: bool = False,
 ) -> BundleVerifyResult:
     """Verify a Witness JVM (or .NET) bundle's manifest, hashes, purity scan, and Sigstore signature."""
-    return verify_bundle(bundle_dir, public_key=public_key, allow_unsigned=allow_unsigned)
+    return verify_bundle(
+        bundle_dir,
+        public_key=public_key,
+        allow_unsigned=allow_unsigned,
+        allow_triage_drift=allow_triage_drift,
+        strict_triage=strict_triage,
+    )

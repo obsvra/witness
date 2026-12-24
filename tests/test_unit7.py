@@ -1,5 +1,6 @@
 """Unit and live-Dafny tests for Unit 7: 3-part atomic cache, auto-fuzz checkers, and testgen."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -118,17 +119,19 @@ class TestCache3PartAndLockRoundTrip(unittest.TestCase):
 
     def test_locked_spec_roundtrips_draft_spec_and_loads_legacy_files(self):
         with tempfile.TemporaryDirectory() as tmp:
-            legacy_path = Path(tmp) / "LegacySplit.locked.json"
+            legacy_path = Path(tmp) / "Legacy.locked.json"
             legacy_path.write_text(
-                '{\n'
-                '  "method_name": "SplitPayment",\n'
-                '  "requirement": "legacy split payment",\n'
-                '  "backend": "dafny",\n'
-                '  "spec_text": "method SplitPayment(N: nat, k: nat) returns (shares: seq<nat>)",\n'
-                '  "content_hash": "0000000000000000000000000000000000000000000000000000000000000000",\n'
-                '  "confirmed_at": "2026-08-24T00:00:00+00:00",\n'
-                '  "finding_count": 0\n'
-                '}\n'
+                json.dumps(
+                    {
+                        "method_name": "SplitPayment",
+                        "requirement": "split payment",
+                        "backend": "dafny",
+                        "spec_text": "method SplitPayment(N: int, k: int) returns (shares: seq<int>)",
+                        "content_hash": "legacyhash",
+                        "confirmed_at": "2026-08-24T17:58:39+00:00",
+                        "finding_count": 5,
+                    }
+                )
             )
             legacy = load_locked_spec(legacy_path)
             self.assertEqual(legacy.method_name, "SplitPayment")

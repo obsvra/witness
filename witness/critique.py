@@ -43,6 +43,7 @@ from typing import Any
 
 from witness.dafny_runner import DEFAULT_DAFNY_PATH, default_dafny_timeout, resolve_dafny_bin
 from witness.draft import DraftSpec
+from witness.fuzz import run_compiled_checker_subprocess
 from witness.llm import (
     OPENROUTER_BASE_URL,
     StructuredRequest,
@@ -86,6 +87,9 @@ For each finding, give:
 - severity: "substantive" for a real behavioral gap, edge case, or scope
   assumption that could violate user intent; "nitpick" for purely stylistic
   or naming preferences that do not change allowed behaviors
+- card_title: optional 5-10 word plain-English headline summarizing the concrete case for a non-engineer reviewer
+- plain_summary: optional 1-2 sentence plain-English explanation of why this edge case matters without Dafny syntax
+- accept_consequence: optional 1 sentence explaining what accepting this behavior permits in production
 
 Only report what you can justify against the literal spec text — do not
 guess at intent beyond what's written. Prioritize the 3-5 sharpest findings
@@ -111,6 +115,9 @@ CRITIQUE_TOOL = {
                             "spec_justification": {"type": "string"},
                             "human_concern": {"type": "string"},
                             "severity": {"type": "string", "enum": ["substantive", "nitpick"]},
+                            "card_title": {"type": "string"},
+                            "plain_summary": {"type": "string"},
+                            "accept_consequence": {"type": "string"},
                         },
                         "required": ["category", "inputs", "spec_justification", "human_concern"],
                     },
@@ -133,20 +140,86 @@ class Finding:
     gate_passed: bool | None = None  # None until verify_finding runs
     gate_detail: str | None = None
     output_unique: bool | None = None
+    card_title: str | None = None
+    plain_summary: str | None = None
+    accept_consequence: str | None = None
 
 
 def _findings_from_data(args: dict[str, Any]) -> list[Finding]:
     return [
         Finding(
             category=f["category"],
-            inputs=f["inputs"],
+            inputs=f.get("inputs") or {},
             output=f.get("output"),
-            spec_justification=f["spec_justification"],
-            human_concern=f["human_concern"],
+            spec_justification=f.get("spec_justification") or "",
+            human_concern=f.get("human_concern") or "",
             severity=f.get("severity") or "substantive",
+            card_title=(str(f["card_title"]).strip() or None) if f.get("card_title") is not None else None,
+            plain_summary=(str(f["plain_summary"]).strip() or None) if f.get("plain_summary") is not None else None,
+            accept_consequence=(
+                (str(f["accept_consequence"]).strip() or None)
+                if f.get("accept_consequence") is not None
+                else None
+            ),
         )
         for f in args["findings"]
     ]
+
+
+def build_critique_request(
+    draft_spec: DraftSpec,
+    requirement: str,
+    *,
+    model: str | None = None,
+    backend: str = "dafny",
+    provider: str | None = None,
+    thinking_budget: int | None = None,
+    cached_content: str | None = None,
+    prior_decisions_summary: str | None = None,
+    load_dotenv: bool = True,
+    auto_detect_key: bool = True,
+) -> StructuredRequest:
+    """Build the Stage [2] concrete critique `StructuredRequest`."""
+    config = resolve_stage_config(
+        2,
+        model=model,
+        provider=provider,
+        default_model=DEFAULT_MODEL,
+        thinking_budget=thinking_budget,
+        cached_content=cached_content,
+        load_dotenv=load_dotenv,
+        auto_detect_key=auto_detect_key,
+    )
+
+    label = "Dafny" if backend == "dafny" else "WhyML"
+    rendered_spec = draft_spec.to_dafny() if backend == "dafny" else draft_spec.to_whyml()
+    sections = [
+        f"Original natural-language requirement:\n\n{requirement}",
+        f"Formal spec ({label}):\n\n{rendered_spec}",
+    ]
+    if prior_decisions_summary:
+        sections.append(
+            "Already-settled user decisions from earlier review rounds "
+            "(do NOT repeat findings the user already accepted; look only for "
+            "new or unresolved behavioral gaps — return an empty findings list "
+            "if no substantive gaps remain):\n\n"
+            + prior_decisions_summary
+        )
+    user_content = "\n\n".join(sections)
+
+    fn = CRITIQUE_TOOL["function"]
+    return StructuredRequest(
+        system_prompt=SYSTEM_PROMPT,
+        user_content=user_content,
+        tool_name=fn["name"],
+        tool_description=fn["description"],
+        json_schema=fn["parameters"],
+        model=config.model,
+        max_tokens=2048,
+        provider=config.provider,
+        thinking_budget=config.thinking_budget,
+        cached_content=config.cached_content,
+    )
 
 
 def critique_spec(
@@ -174,45 +247,17 @@ def critique_spec(
     already accepted or rejected in earlier convergence rounds so the critic
     focuses on remaining unexamined gaps rather than repeating settled points.
     """
-    config = resolve_stage_config(
-        2,
+    request = build_critique_request(
+        draft_spec,
+        requirement,
         model=model,
+        backend=backend,
         provider=provider,
-        default_model=DEFAULT_MODEL,
         thinking_budget=thinking_budget,
         cached_content=cached_content,
+        prior_decisions_summary=prior_decisions_summary,
         load_dotenv=(client is None),
         auto_detect_key=(client is None),
-    )
-
-    label = "Dafny" if backend == "dafny" else "WhyML"
-    rendered_spec = draft_spec.to_dafny() if backend == "dafny" else draft_spec.to_whyml()
-    sections = [
-        f"Original natural-language requirement:\n\n{requirement}",
-        f"Formal spec ({label}):\n\n{rendered_spec}",
-    ]
-    if prior_decisions_summary:
-        sections.append(
-            "Already-settled user decisions from earlier review rounds "
-            "(do NOT repeat findings the user already accepted; look only for "
-            "new or unresolved behavioral gaps — return an empty findings list "
-            "if no substantive gaps remain):\n\n"
-            + prior_decisions_summary
-        )
-    user_content = "\n\n".join(sections)
-
-    fn = CRITIQUE_TOOL["function"]
-    request = StructuredRequest(
-        system_prompt=SYSTEM_PROMPT,
-        user_content=user_content,
-        tool_name=fn["name"],
-        tool_description=fn["description"],
-        json_schema=fn["parameters"],
-        model=config.model,
-        max_tokens=2048,
-        provider=config.provider,
-        thinking_budget=config.thinking_budget,
-        cached_content=config.cached_content,
     )
     data = call_structured(request, client=client, sleep_fn=time.sleep)
     return _findings_from_data(data)
@@ -439,16 +484,7 @@ def verify_finding(
             return Finding(**{**finding.__dict__, "gate_passed": False, "gate_detail": detail})
 
         module_dir = out_dir.parent / f"{out_dir.name}-py"
-        sys.path.insert(0, str(module_dir))
-        try:
-            for name in list(sys.modules):
-                if name in ("module_", "_dafny", "System_"):
-                    del sys.modules[name]
-            import module_ as m  # type: ignore
-
-            violated = m.default__.CheckCandidate(*arg_values).VerbatimString(False)
-        finally:
-            sys.path.remove(str(module_dir))
+        violated = run_compiled_checker_subprocess(module_dir, "CheckCandidate", arg_values)
 
     passed = violated == ""
     detail = "candidate genuinely satisfies the spec as claimed" if passed else f"model's claim was wrong: {violated}"

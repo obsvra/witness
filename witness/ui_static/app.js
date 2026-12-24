@@ -28,28 +28,47 @@ const state = {
   activeSessionStatus: null,
   activeSessionUpdatedAt: null,
   lastPolledStatus: null,
+  refreshingViews: false,
+  refreshQueued: false,
+  refreshSeq: 0,
   pollTimer: null,
   pollToken: 0,
+  batchPollTimer: null,
   pendingKey: null,
-  decisions: {}, // index -> { accepted: bool|null, note: string }
+  decisions: {}, // index -> { finding_id, verdict: 'accept'|'reject'|'defer'|null, note: string }
   ambiguityAnswers: {},
   lastRepoMarkdown: null,
   inspectorContent: "",
+  triageResult: null,
   ownerToken: _consumeOwnerTokenFromUrl(),
+  reviewToken: new URLSearchParams(window.location.search).get("review_token") || null,
+  scopedContext: null,
+  actor: localStorage.getItem("witness-reviewer-actor") || "",
+  shareBatchId: null,
+  shareBatchName: null,
 };
 
 const STATUS_META = {
+  queued: ["QUEUED", "neutral"],
   running: ["RUNNING", "info"],
+  drafting: ["DRAFTING", "info"],
+  ready_for_critique: ["DRAFT READY", "info"],
+  critiquing: ["CRITIQUING", "info"],
+  batch_waiting: ["CLOUD BATCH", "info"],
   awaiting_ambiguities: ["CLARIFY", "warn"],
   awaiting_confirmation: ["YOUR REVIEW", "warn"],
+  awaiting_ratification: ["RATIFY LOCK", "warn"],
+  conflict_resolution: ["CONFLICT", "danger"],
+  locked: ["LOCKED", "info"],
   proving: ["PROVING", "info"],
   completed: ["VERIFIED", "verified"],
   failed: ["FAILED", "danger"],
   cancelled: ["CANCELLED", "neutral"],
 };
 
-function formatStatusPill(status) {
-  const [label, cls] = STATUS_META[status] || [status || "UNKNOWN", "neutral"];
+function formatStatusPill(status, overrideLabel = null) {
+  const [defaultLabel, cls] = STATUS_META[status] || [status || "UNKNOWN", "neutral"];
+  const label = overrideLabel || defaultLabel;
   return `<span class="status-pill ${esc(cls)}">${esc(label)}</span>`;
 }
 
@@ -66,7 +85,9 @@ function esc(str) {
 
 async function api(path, options = {}) {
   const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
-  if (state.ownerToken) {
+  if (state.reviewToken) {
+    headers["X-Witness-Review-Token"] = state.reviewToken;
+  } else if (state.ownerToken) {
     headers["X-Witness-Owner-Token"] = state.ownerToken;
   }
   const res = await fetch(path, {
@@ -94,6 +115,9 @@ function switchTab(tabName) {
   });
   if (tabName === "repo") {
     loadRepoDashboard();
+  }
+  if (tabName === "batch") {
+    refreshAllViews();
   }
 }
 
@@ -181,7 +205,7 @@ async function startInterview() {
     state.ambiguityAnswers = {};
     renderSession(session);
     startPolling(session.id);
-    loadSessionsList();
+    refreshAllViews();
   } catch (err) {
     errEl.textContent = err.message;
     $("#start-interview-btn").disabled = false;
@@ -202,21 +226,28 @@ function startPolling(sessionId) {
     state.pollTimer = null;
     if (token !== state.pollToken || state.activeSessionId !== sessionId) return;
     try {
-      const session = await api(`/api/sessions/${sessionId}`);
+      const actorSuffix = !state.reviewToken && state.actor ? `?actor=${encodeURIComponent(state.actor)}` : "";
+      const session = await api(`/api/sessions/${sessionId}${actorSuffix}`);
       if (token !== state.pollToken || state.activeSessionId !== sessionId) return;
       const statusChanged = state.lastPolledStatus !== session.status;
       state.lastPolledStatus = session.status;
       renderSession(session);
-      const parked = ["completed", "failed", "cancelled", "awaiting_ambiguities", "awaiting_confirmation"].includes(
-        session.status
-      );
+      const parked = [
+        "completed",
+        "failed",
+        "cancelled",
+        "awaiting_ambiguities",
+        "awaiting_confirmation",
+        "awaiting_ratification",
+        "conflict_resolution",
+      ].includes(session.status);
       if (statusChanged || parked) {
-        loadSessionsList();
+        refreshAllViews();
       }
       if (parked) {
         stopPolling();
         $("#start-interview-btn").disabled = false;
-        if (session.status === "completed") {
+        if (session.status === "completed" && !state.reviewToken) {
           loadRepoDashboard();
         }
         return;
@@ -244,10 +275,26 @@ function updateStepper(session) {
   const hasContract = Boolean(session.contract_summary);
   let activeIdx = 0;
   if (status === "completed") activeIdx = 4;
-  else if (status === "proving") activeIdx = 3;
-  else if (status === "awaiting_confirmation" || status === "awaiting_ambiguities") activeIdx = 2;
-  else if (hasContract) activeIdx = 1;
-  else activeIdx = 0;
+  else if (status === "proving" || status === "locked") activeIdx = 3;
+  else if (
+    status === "failed" &&
+    (session.failure_status === "proof_failed" || Boolean(session.lock_path))
+  ) {
+    activeIdx = 3;
+  } else if (
+    status === "awaiting_confirmation" ||
+    status === "awaiting_ratification" ||
+    status === "awaiting_ambiguities" ||
+    status === "conflict_resolution"
+  ) {
+    activeIdx = 2;
+  } else if (status === "queued" || status === "drafting") {
+    activeIdx = 0;
+  } else if (status === "critiquing" || status === "ready_for_critique" || status === "batch_waiting" || hasContract) {
+    activeIdx = 1;
+  } else {
+    activeIdx = 0;
+  }
 
   steps.forEach((el, idx) => {
     el.classList.remove("active", "done", "failed");
@@ -259,10 +306,14 @@ function updateStepper(session) {
   });
 }
 
-function syncSessionChipInDom(sessionId, status) {
+function syncSessionChipsInDom(sessionId, status) {
   if (!sessionId || !status) return;
-  const rowPill = document.querySelector(`.session-row[data-sid="${CSS.escape(String(sessionId))}"] .status-pill`);
-  if (rowPill) rowPill.outerHTML = formatStatusPill(status);
+  const escapedId = CSS.escape(String(sessionId));
+  const pillHtml = formatStatusPill(status);
+  const rowPill = document.querySelector(`.session-row[data-sid="${escapedId}"] .status-pill`);
+  if (rowPill) rowPill.outerHTML = pillHtml;
+  const batchPill = document.querySelector(`tr[data-session-row="${escapedId}"] .status-pill`);
+  if (batchPill) batchPill.outerHTML = pillHtml;
 }
 
 function renderSession(session) {
@@ -274,7 +325,7 @@ function renderSession(session) {
   ) {
     return;
   }
-  syncSessionChipInDom(session.id, session.status);
+  syncSessionChipsInDom(session.id, session.status);
   if (state.activeSessionId === session.id || !state.activeSessionId) {
     state.activeSessionStatus = session.status;
     state.activeSessionUpdatedAt = session.updated_at ?? null;
@@ -282,7 +333,8 @@ function renderSession(session) {
   $("#session-stage-card").classList.remove("hidden");
   const terminal = ["completed", "failed", "cancelled"].includes(session.status);
   $("#cancel-session-btn").classList.toggle("hidden", terminal);
-  $("#start-interview-btn").disabled = !terminal;
+  $("#retry-session-btn").classList.toggle("hidden", session.status !== "failed");
+  $("#start-interview-btn").disabled = !terminal && session.batch_id == null;
 
   const badge = $("#session-status-badge");
   const [label, cls] = STATUS_META[session.status] || [session.status, "neutral"];
@@ -292,7 +344,18 @@ function renderSession(session) {
   const contract = session.contract_summary;
   $("#session-method-title").textContent = contract
     ? contract.signature
-    : "Synthesizing formal contract…";
+    : session.label || "Synthesizing formal contract…";
+
+  const reqEl = $("#session-requirement-text");
+  if (reqEl) {
+    if (session.requirement) {
+      reqEl.textContent = session.requirement;
+      reqEl.classList.remove("hidden");
+    } else {
+      reqEl.classList.add("hidden");
+    }
+  }
+
   $("#session-stage-message").textContent = session.stage_message || "";
   $("#session-round-pill").textContent = `Round ${Math.max(1, session.current_round)} / ${session.max_rounds}`;
   $("#session-elapsed").textContent = `${session.elapsed_seconds.toFixed(1)}s`;
@@ -342,7 +405,7 @@ function renderSession(session) {
   const findPanel = $("#findings-panel");
   if (session.status === "awaiting_confirmation" && session.pending_findings.length) {
     findPanel.classList.remove("hidden");
-    const fKey = `find:${session.id}:r${session.current_round}:${session.pending_findings.length}`;
+    const fKey = `find:${session.id}:r${session.current_round}:${session.pending_findings.length}:${state.actor || ""}`;
     if (state.pendingKey !== fKey) {
       state.pendingKey = fKey;
       state.decisions = {};
@@ -350,6 +413,29 @@ function renderSession(session) {
     }
   } else {
     findPanel.classList.add("hidden");
+  }
+
+  // Conflict resolution panel
+  const confPanel = $("#conflict-panel");
+  if (confPanel) {
+    if (session.status === "conflict_resolution" && (session.conflicts || []).length) {
+      confPanel.classList.remove("hidden");
+      renderConflictCards(session);
+    } else {
+      confPanel.classList.add("hidden");
+    }
+  }
+
+  // Explicit ratification panel (zero-finding rounds)
+  const ratPanel = $("#ratification-panel");
+  if (ratPanel) {
+    if (session.status === "awaiting_ratification") {
+      ratPanel.classList.remove("hidden");
+      $("#ratification-summary").textContent =
+        (contract && (contract.raw_dfy || contract.signature)) || session.requirement;
+    } else {
+      ratPanel.classList.add("hidden");
+    }
   }
 
   // Round history
@@ -469,7 +555,12 @@ function renderAmbiguityCards(questions) {
 function renderFindingCards(findings) {
   const container = $("#findings-list");
   findings.forEach((f) => {
-    state.decisions[f.index] = { accepted: null, note: "" };
+    state.decisions[f.index] = {
+      finding_id: f.finding_id || null,
+      verdict: f.verdict || null,
+      note: f.note || "",
+      pin: Boolean(f.pin),
+    };
   });
 
   const badgeLabel = {
@@ -479,51 +570,102 @@ function renderFindingCards(findings) {
   };
 
   container.innerHTML = findings
-    .map(
-      (f) => `
-      <div class="finding-card" data-idx="${f.index}">
+    .map((f) => {
+      const d = state.decisions[f.index];
+      const cardCls =
+        d.verdict === "accept"
+          ? "accepted"
+          : d.verdict === "reject"
+          ? "rejected"
+          : d.verdict === "defer"
+          ? "deferred"
+          : "";
+      const qp = f.quorum_progress || {};
+      const assigned = f.assigned_to || [];
+      const priorResps = f.responses || [];
+      const showMulti = assigned.length > 0 || (qp.required && qp.required > 1) || priorResps.length > 0;
+      const multiMetaHtml = showMulti
+        ? `<div class="finding-multi-meta">
+            ${assigned.length ? `<span class="badge">Assigned: ${esc(assigned.join(", "))}</span>` : ""}
+            ${qp.required ? `<span class="badge">Quorum: ${qp.accepted || 0}/${qp.required}</span>` : ""}
+            ${priorResps
+              .map(
+                (r) =>
+                  `<span class="status-pill ${r.verdict === "accept" ? "verified" : r.verdict === "reject" ? "danger" : "neutral"}">${esc(r.respondent_id)}: ${esc(r.verdict)}</span>`
+              )
+              .join(" ")}
+          </div>`
+        : "";
+      const decisionQuestion = (f.presentation && f.presentation.decision_question) || f.question || "Does this behavior match your intent?";
+      return `
+      <div class="finding-card ${cardCls}" data-idx="${f.index}">
         <div class="finding-top">
           <div class="finding-headline">${esc(f.headline)}</div>
           <span class="badge ${esc(f.source)}">${esc(badgeLabel[f.source] || f.category)}</span>
         </div>
-        <p class="finding-concern">${esc(f.human_concern)}</p>
+        <p class="finding-concern"><strong>Why Witness flagged this:</strong> ${esc(f.human_concern)}</p>
+        ${multiMetaHtml}
         <div class="finding-actions">
-          <span class="muted small">${esc(f.question)}</span>
+          <strong class="finding-question">${esc(decisionQuestion)}</strong>
           <div class="toggle-pair">
-            <button type="button" class="choice-btn accept" data-action="accept" data-idx="${f.index}">Accept</button>
-            <button type="button" class="choice-btn reject" data-action="reject" data-idx="${f.index}">Reject</button>
+            <button type="button" class="choice-btn accept ${d.verdict === "accept" ? "selected" : ""}" data-action="accept" data-idx="${f.index}">Yes — Matches Intent</button>
+            <button type="button" class="choice-btn reject ${d.verdict === "reject" ? "selected" : ""}" data-action="reject" data-idx="${f.index}">No — Change Spec</button>
+            <button type="button" class="choice-btn defer ${d.verdict === "defer" ? "selected" : ""}" data-action="defer" data-idx="${f.index}">Defer</button>
           </div>
         </div>
-        <div class="reject-note-wrap hidden" data-note-wrap="${f.index}">
+        ${
+          f.output
+            ? `<div class="accept-pin-wrap ${d.verdict === "accept" ? "" : "hidden"}" data-pin-wrap="${f.index}">
+                <label class="checkbox-pill small">
+                  <input type="checkbox" class="pin-example-check" data-idx="${f.index}" ${d.pin ? "checked" : ""} />
+                  <span>Pin exact output in spec${f.output_unique === false ? " (recommended — multiple outputs allowed)" : ""}</span>
+                </label>
+              </div>`
+            : ""
+        }
+        <div class="reject-note-wrap ${d.verdict === "reject" ? "" : "hidden"}" data-note-wrap="${f.index}">
           <input
             type="text"
             class="reject-note-input"
             data-idx="${f.index}"
+            value="${esc(d.note)}"
             placeholder="Optional: explain what should happen instead (e.g. '$0 cart should have $0 shipping')"
           />
         </div>
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
 
   container.querySelectorAll(".choice-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const idx = Number(btn.dataset.idx);
-      const accepted = btn.dataset.action === "accept";
-      state.decisions[idx].accepted = accepted;
+      const verdict = btn.dataset.action;
+      state.decisions[idx].verdict = verdict;
 
       const card = container.querySelector(`.finding-card[data-idx="${idx}"]`);
-      card.classList.toggle("accepted", accepted);
-      card.classList.toggle("rejected", !accepted);
-      card.querySelector(".choice-btn.accept").classList.toggle("selected", accepted);
-      card.querySelector(".choice-btn.reject").classList.toggle("selected", !accepted);
+      card.classList.toggle("accepted", verdict === "accept");
+      card.classList.toggle("rejected", verdict === "reject");
+      card.classList.toggle("deferred", verdict === "defer");
+      card.querySelector(".choice-btn.accept").classList.toggle("selected", verdict === "accept");
+      card.querySelector(".choice-btn.reject").classList.toggle("selected", verdict === "reject");
+      const deferBtn = card.querySelector(".choice-btn.defer");
+      if (deferBtn) deferBtn.classList.toggle("selected", verdict === "defer");
 
+      const pinWrap = card.querySelector(`[data-pin-wrap="${idx}"]`);
+      if (pinWrap) pinWrap.classList.toggle("hidden", verdict !== "accept");
       const noteWrap = card.querySelector(`[data-note-wrap="${idx}"]`);
-      noteWrap.classList.toggle("hidden", accepted);
-      if (!accepted) {
+      noteWrap.classList.toggle("hidden", verdict !== "reject");
+      if (verdict === "reject") {
         noteWrap.querySelector("input").focus();
       }
       updateDecisionProgress(findings.length);
+    });
+  });
+
+  container.querySelectorAll(".pin-example-check").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const idx = Number(chk.dataset.idx);
+      state.decisions[idx].pin = Boolean(chk.checked);
     });
   });
 
@@ -538,29 +680,160 @@ function renderFindingCards(findings) {
 }
 
 function updateDecisionProgress(total) {
-  const answered = Object.values(state.decisions).filter((d) => d.accepted !== null).length;
-  $("#decision-progress").textContent = `${answered} / ${total} reviewed`;
-  $("#submit-decisions-btn").disabled = answered < total;
+  const vals = Object.values(state.decisions);
+  const finalized = vals.filter((d) => d.verdict === "accept" || d.verdict === "reject").length;
+  const touched = vals.filter((d) => d.verdict !== null).length;
+  const deferred = vals.filter((d) => d.verdict === "defer").length;
+  const extra = deferred ? ` · ${deferred} deferred` : "";
+  $("#decision-progress").textContent = `${finalized} / ${total} reviewed${extra}`;
+  $("#submit-decisions-btn").disabled = finalized < total;
+  const saveBtn = $("#save-progress-btn");
+  if (saveBtn) {
+    saveBtn.classList.toggle("hidden", touched === 0 || finalized === total);
+  }
 }
 
-async function submitDecisions() {
+function renderConflictCards(session) {
+  const container = $("#conflict-list");
+  if (!container) return;
+  const conflicts = session.conflicts || [];
+  const canResolve = session.can_resolve_conflicts !== false;
+  container.innerHTML = conflicts
+    .map((c) => {
+      const votesHtml = (c.responses || [])
+        .map((r) => {
+          const pillCls = r.verdict === "accept" ? "verified" : r.verdict === "reject" ? "danger" : "neutral";
+          return `
+            <div class="conflict-vote-row">
+              <span class="status-pill ${pillCls}">${esc(r.verdict)}</span>
+              <strong class="mono">${esc(r.respondent_id)}</strong>
+              <span class="badge">${esc(r.role || "reviewer")}</span>
+              ${r.note ? `<span class="muted">“${esc(r.note)}”</span>` : ""}
+            </div>`;
+        })
+        .join("");
+
+      const actionHtml = canResolve
+        ? `<div class="ratify-controls">
+             <input type="text" class="reject-note-input" data-resolve-note="${esc(c.finding_id)}" placeholder="Optional arbiter rationale note" />
+             <div class="toolbar-actions">
+               <button type="button" class="btn btn-primary btn-sm" data-resolve-fid="${esc(c.finding_id)}" data-resolve-verdict="accept">Resolve: Accept</button>
+               <button type="button" class="btn btn-ghost btn-sm" data-resolve-fid="${esc(c.finding_id)}" data-resolve-verdict="reject">Resolve: Reject (Redraft)</button>
+             </div>
+           </div>`
+        : `<div class="muted small">Awaiting arbitration by ${esc((session.policy && session.policy.arbiter) || "owner")}.</div>`;
+
+      return `
+        <div class="conflict-card">
+          <div class="finding-top">
+            <div class="finding-headline">${esc(c.headline)}</div>
+            <span class="status-pill danger">Disagreement</span>
+          </div>
+          <p class="finding-concern">${esc(c.human_concern)}</p>
+          <div class="conflict-votes">${votesHtml}</div>
+          ${actionHtml}
+        </div>`;
+    })
+    .join("");
+
+  container.querySelectorAll("[data-resolve-fid]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const fid = btn.dataset.resolveFid;
+      const verdict = btn.dataset.resolveVerdict;
+      const noteInp = container.querySelector(`[data-resolve-note="${fid}"]`);
+      resolveConflictFinding(fid, verdict, noteInp ? noteInp.value.trim() : "");
+    });
+  });
+}
+
+async function resolveConflictFinding(findingId, verdict, note) {
   if (!state.activeSessionId) return;
-  const decisions = Object.entries(state.decisions).map(([idx, val]) => ({
-    index: Number(idx),
-    accepted: Boolean(val.accepted),
-    note: val.note || "",
-  }));
-  $("#submit-decisions-btn").disabled = true;
   try {
-    const session = await api(`/api/sessions/${state.activeSessionId}/decisions`, {
+    const body = { resolutions: [{ finding_id: findingId, verdict, note: note || null }] };
+    if (!state.reviewToken && state.actor) body.actor = state.actor;
+    const session = await api(`/api/sessions/${state.activeSessionId}/resolve`, {
       method: "POST",
-      body: JSON.stringify({ decisions }),
+      body: JSON.stringify(body),
     });
     state.pendingKey = null;
     renderSession(session);
+    startPolling(session.id);
+    refreshAllViews();
+  } catch (err) {
+    alert(`Conflict resolution failed: ${err.message}`);
+  }
+}
+
+async function submitDecisions(allowPartial = false) {
+  if (!state.activeSessionId) return;
+  const entries = Object.entries(state.decisions).filter(([, val]) =>
+    allowPartial ? val.verdict !== null : val.verdict === "accept" || val.verdict === "reject"
+  );
+  const decisions = entries.map(([idx, val]) => ({
+    index: Number(idx),
+    ...(val.finding_id ? { finding_id: val.finding_id } : {}),
+    verdict: val.verdict,
+    accepted: val.verdict === "accept",
+    note: val.note || "",
+    ...(val.verdict === "accept" && val.pin ? { pin: true } : {}),
+  }));
+
+  $("#submit-decisions-btn").disabled = true;
+  try {
+    const payload = { decisions, allow_partial: allowPartial };
+    if (!state.reviewToken && state.actor) payload.actor = state.actor;
+    const session = await api(`/api/sessions/${state.activeSessionId}/decisions`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    if (!allowPartial) {
+      state.pendingKey = null;
+    }
+    renderSession(session);
+    startPolling(session.id);
+    refreshAllViews();
   } catch (err) {
     alert(`Failed to submit decisions: ${err.message}`);
     $("#submit-decisions-btn").disabled = false;
+  }
+}
+
+async function submitRatification(approve) {
+  if (!state.activeSessionId) return;
+  const note = ($("#ratify-note-input") && $("#ratify-note-input").value.trim()) || "";
+  if (!approve && !note) {
+    alert("Provide a brief note describing what should change before requesting a redraft.");
+    return;
+  }
+  try {
+    const payload = { approve, note };
+    if (!state.reviewToken && state.actor) payload.actor = state.actor;
+    const session = await api(`/api/sessions/${state.activeSessionId}/ratify`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    state.pendingKey = null;
+    renderSession(session);
+    startPolling(session.id);
+    refreshAllViews();
+  } catch (err) {
+    alert(`Failed to ratify session: ${err.message}`);
+  }
+}
+
+async function retrySession() {
+  if (!state.activeSessionId) return;
+  try {
+    const session = await api(`/api/sessions/${state.activeSessionId}/retry`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    state.pendingKey = null;
+    renderSession(session);
+    startPolling(session.id);
+    refreshAllViews();
+  } catch (err) {
+    alert(`Retry failed: ${err.message}`);
   }
 }
 
@@ -568,12 +841,16 @@ async function submitAmbiguities() {
   if (!state.activeSessionId) return;
   $("#submit-ambiguities-btn").disabled = true;
   try {
+    const payload = { answers: state.ambiguityAnswers };
+    if (!state.reviewToken && state.actor) payload.actor = state.actor;
     const session = await api(`/api/sessions/${state.activeSessionId}/ambiguities`, {
       method: "POST",
-      body: JSON.stringify({ answers: state.ambiguityAnswers }),
+      body: JSON.stringify(payload),
     });
     state.pendingKey = null;
     renderSession(session);
+    startPolling(session.id);
+    refreshAllViews();
   } catch (err) {
     alert(`Failed to submit clarifications: ${err.message}`);
   } finally {
@@ -590,14 +867,55 @@ async function cancelSession() {
     });
     renderSession(session);
     stopPolling();
+    refreshAllViews();
   } catch (err) {
     alert(err.message);
   }
 }
 
-async function loadSessionsList() {
+async function openSessionInInterview(sid) {
+  switchTab("interview");
+  state.activeSessionId = sid;
+  state.activeSessionStatus = null;
+  state.activeSessionUpdatedAt = null;
+  state.pendingKey = null;
+  const actorSuffix = !state.reviewToken && state.actor ? `?actor=${encodeURIComponent(state.actor)}` : "";
+  const snap = await api(`/api/sessions/${sid}${actorSuffix}`);
+  renderSession(snap);
+  if (!["completed", "failed", "cancelled"].includes(snap.status)) {
+    startPolling(sid);
+  } else {
+    stopPolling();
+  }
+  refreshAllViews();
+}
+
+async function refreshAllViews() {
+  if (state.refreshingViews) {
+    state.refreshQueued = true;
+    return;
+  }
+  state.refreshingViews = true;
+  const seq = ++state.refreshSeq;
+  try {
+    if (state.reviewToken) {
+      await loadInbox(seq);
+    } else {
+      await Promise.all([loadSessionsList(seq), loadInbox(seq), loadBatches(seq), loadWaves(seq)]);
+    }
+  } finally {
+    state.refreshingViews = false;
+    if (state.refreshQueued) {
+      state.refreshQueued = false;
+      refreshAllViews();
+    }
+  }
+}
+
+async function loadSessionsList(seq = undefined) {
   try {
     const data = await api("/api/sessions");
+    if (seq !== undefined && seq < state.refreshSeq) return;
     const list = $("#sessions-list");
     if (!data.sessions || !data.sessions.length) {
       list.innerHTML = `<div class="muted small">No sessions yet in this run.</div>`;
@@ -616,24 +934,586 @@ async function loadSessionsList() {
       )
       .join("");
     list.querySelectorAll(".session-row").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const sid = btn.dataset.sid;
-        state.activeSessionId = sid;
-        state.activeSessionStatus = null;
-        state.activeSessionUpdatedAt = null;
-        state.pendingKey = null;
-        const snap = await api(`/api/sessions/${sid}`);
-        renderSession(snap);
-        if (!["completed", "failed", "cancelled"].includes(snap.status)) {
-          startPolling(sid);
-        } else {
-          stopPolling();
-        }
-        loadSessionsList();
-      });
+      btn.addEventListener("click", () => openSessionInInterview(btn.dataset.sid));
     });
+
+    if (state.activeSessionId) {
+      const cur = data.sessions.find((s) => s.id === state.activeSessionId);
+      if (cur) {
+        const shouldSyncSnapshot =
+          cur.status !== state.activeSessionStatus ||
+          (typeof cur.updated_at === "number" &&
+            (state.activeSessionUpdatedAt === null || cur.updated_at >= state.activeSessionUpdatedAt) &&
+            cur.updated_at !== state.activeSessionUpdatedAt);
+        if (shouldSyncSnapshot) {
+          const actorSuffix = !state.reviewToken && state.actor ? `?actor=${encodeURIComponent(state.actor)}` : "";
+          const snap = await api(`/api/sessions/${cur.id}${actorSuffix}`);
+          if (state.activeSessionId === cur.id) {
+            renderSession(snap);
+          }
+        }
+        const activeComputeStates = [
+          "queued",
+          "running",
+          "drafting",
+          "ready_for_critique",
+          "critiquing",
+          "batch_waiting",
+          "locked",
+          "proving",
+        ];
+        if (activeComputeStates.includes(cur.status) && state.pollTimer === null) {
+          startPolling(cur.id);
+        }
+      }
+    }
   } catch {
     // ignore transient poll errors
+  }
+}
+
+/* -------------------------------------------------------------------------
+ * Batch Queue, Stage [0] Triage & Unified Inbox
+ * ------------------------------------------------------------------------- */
+async function loadInbox(seq = undefined) {
+  try {
+    const query = !state.reviewToken && state.actor ? `?actor=${encodeURIComponent(state.actor)}` : "";
+    const data = await api(`/api/inbox${query}`);
+    if (seq !== undefined && seq < state.refreshSeq) return;
+    const pill = $("#inbox-count-pill");
+    if (pill) pill.textContent = String(data.count || 0);
+
+    const list = $("#inbox-list");
+    if (!list) return;
+    if (!data.items || !data.items.length) {
+      list.innerHTML = `<div class="muted small">Inbox clear — no sessions awaiting review.</div>`;
+      return;
+    }
+
+    const statusLabel = {
+      awaiting_ambiguities: "Clarify Ambiguities",
+      awaiting_confirmation: "Review Edge Cases",
+      awaiting_ratification: "Ratify Contract",
+      conflict_resolution: "Resolve Conflict",
+    };
+
+    list.innerHTML = data.items
+      .map((s) => {
+        const title = (s.contract_summary && s.contract_summary.method_name) || s.method_name || s.id;
+        const countTag = s.pending_count ? ` (${s.pending_count})` : "";
+        const pillCls = s.status === "conflict_resolution" ? "danger" : "warn";
+        return `
+          <div class="inbox-card">
+            <div>
+              <div class="stage-title-row">
+                <span class="status-pill ${pillCls}">${esc(statusLabel[s.status] || s.status)}${esc(countTag)}</span>
+                <strong class="mono">${esc(title)}</strong>
+                <span class="badge">Round ${Math.max(1, s.current_round)}/${s.max_rounds}</span>
+              </div>
+              <div class="muted small">${esc(s.requirement.slice(0, 140))}${s.requirement.length > 140 ? "…" : ""}</div>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" data-open-session="${esc(s.id)}">Review</button>
+          </div>`;
+      })
+      .join("");
+  } catch {
+    // ignore transient poll errors
+  }
+}
+
+async function loadBatches(seq = undefined) {
+  try {
+    const data = await api("/api/batches");
+    if (seq !== undefined && seq < state.refreshSeq) return;
+    const pill = $("#inbox-count-pill");
+    if (pill && data.inbox_count !== undefined) {
+      pill.textContent = String(data.inbox_count);
+    }
+    const list = $("#batches-list");
+    if (!list) return;
+    if (!data.batches || !data.batches.length) {
+      list.innerHTML = `<div class="muted small">No batches created yet. Use the form on the right to queue one.</div>`;
+      return;
+    }
+
+    list.innerHTML = data.batches
+      .map((b) => {
+        const c = b.counts || {};
+        const rows = (b.items || [])
+          .map((item) => {
+            const name = item.method_name || item.id;
+            const res = item.result || {};
+            const actions = [];
+            if (["awaiting_ambiguities", "awaiting_confirmation", "awaiting_ratification", "conflict_resolution"].includes(item.status)) {
+              actions.push(
+                `<button type="button" class="btn btn-primary btn-sm" data-open-session="${esc(item.id)}">Review</button>`
+              );
+            } else {
+              actions.push(
+                `<button type="button" class="btn btn-ghost btn-sm" data-open-session="${esc(item.id)}">View</button>`
+              );
+            }
+            if (item.status === "failed") {
+              actions.push(
+                `<button type="button" class="btn btn-ghost btn-sm" data-retry-session="${esc(item.id)}">Retry</button>`
+              );
+            }
+            if (item.lock_path) {
+              actions.push(
+                `<button type="button" class="link-btn" data-inspect="${esc(item.lock_path)}">Lock</button>`
+              );
+            }
+            if (res.dfy_path) {
+              actions.push(
+                `<button type="button" class="link-btn" data-inspect="${esc(res.dfy_path)}">Proof</button>`
+              );
+            }
+            return `
+              <tr data-session-row="${esc(item.id)}">
+                <td class="mono"><strong>${esc(name)}</strong></td>
+                <td>${formatStatusPill(item.status)}</td>
+                <td class="mono small">r${item.current_round}/${item.max_rounds}</td>
+                <td class="small muted">${esc(item.stage_message || "")}</td>
+                <td class="right"><div class="action-group">${actions.join(" ")}</div></td>
+              </tr>`;
+          })
+          .join("");
+
+        return `
+          <div class="batch-card">
+            <div class="batch-card-head">
+              <div>
+                <div class="stage-title-row">
+                  <strong class="mono">${esc(b.name)}</strong>
+                  <span class="badge mono">${esc(b.id)}</span>
+                </div>
+                <div class="batch-counts">
+                  <span class="badge">total: ${c.total || 0}</span>
+                  <span class="badge concrete">review: ${c.awaiting_human || 0}</span>
+                  <span class="badge">queued/active: ${(c.queued || 0) + (c.computing || 0)}</span>
+                  <span class="badge">locked: ${c.locked || 0}</span>
+                  <span class="badge">verified: ${c.completed || 0}</span>
+                  <span class="badge">failed: ${c.failed || 0}</span>
+                </div>
+              </div>
+              <div class="toolbar-actions">
+                <button type="button" class="btn btn-ghost btn-sm" data-share-batch="${esc(b.id)}" data-share-name="${esc(b.name)}">Share Link</button>
+                ${
+                  c.locked
+                    ? `<button type="button" class="btn btn-ghost btn-sm" data-run-batch="${esc(b.id)}" data-prove-only="true">Prove Locked (${c.locked})</button>`
+                    : ""
+                }
+                <button type="button" class="btn btn-ghost btn-sm" data-run-batch="${esc(b.id)}">Run Workers</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="repo-table">
+                <thead>
+                  <tr>
+                    <th>Function</th>
+                    <th>Status</th>
+                    <th>Round</th>
+                    <th>Stage</th>
+                    <th class="right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>${rows}</tbody>
+              </table>
+            </div>
+          </div>`;
+      })
+      .join("");
+  } catch {
+    // ignore transient poll errors
+  }
+}
+
+async function runBatchTriage() {
+  const errEl = $("#batch-composer-error");
+  errEl.textContent = "";
+  const raw = $("#batch-requirements-input").value.trim();
+  if (!raw) {
+    errEl.textContent = "Paste a feature description to analyze.";
+    return;
+  }
+  const btn = $("#batch-run-triage-btn");
+  btn.disabled = true;
+  btn.textContent = "Analyzing Stage 0…";
+  try {
+    const res = await api("/api/triage", {
+      method: "POST",
+      body: JSON.stringify({ requirement: raw }),
+    });
+    state.triageResult = res;
+    const preview = $("#batch-triage-preview");
+    preview.classList.remove("hidden");
+    const coreHtml = (res.verifiable_core || []).length
+      ? res.verifiable_core
+          .map(
+            (c, idx) => `
+          <label class="triage-core-item">
+            <input type="checkbox" class="triage-core-check" data-core-idx="${idx}" checked />
+            <div>
+              <strong class="mono">${esc(c.name)}</strong> — ${esc(c.summary)}
+              <div class="muted small">${esc(c.requirement)}</div>
+            </div>
+          </label>`
+          )
+          .join("")
+      : `<div class="muted small">No pure verifiable core components found.</div>`;
+    const shellHtml = (res.unprovable_requirements || []).length
+      ? `<div class="triage-shell-item"><strong>Excluded Effectful Shell:</strong> ${res.unprovable_requirements
+          .map((s) => esc(s.name))
+          .join(", ")}</div>`
+      : "";
+    preview.innerHTML = coreHtml + shellHtml;
+  } catch (err) {
+    errEl.textContent = err.message;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Analyze Core (Stage 0)";
+  }
+}
+
+async function createBatchFromUI() {
+  const errEl = $("#batch-composer-error");
+  errEl.textContent = "";
+  const triageMode = $("#batch-triage-toggle") && $("#batch-triage-toggle").checked;
+  const name = ($("#batch-name-input").value || "").trim() || "ui-batch";
+
+  let items = [];
+  if (triageMode) {
+    if (!state.triageResult) {
+      errEl.textContent = "Click 'Analyze Core (Stage 0)' first to extract core components.";
+      return;
+    }
+    const checked = $$(".triage-core-check:checked");
+    checked.forEach((cb) => {
+      const comp = (state.triageResult.verifiable_core || [])[Number(cb.dataset.coreIdx)];
+      if (comp) items.push({ label: comp.name, requirement: comp.requirement });
+    });
+  } else {
+    const raw = $("#batch-requirements-input").value.trim();
+    items = raw
+      .split(/\n\s*\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  if (!items.length) {
+    errEl.textContent = "Add at least one requirement before queueing.";
+    return;
+  }
+
+  $("#batch-create-btn").disabled = true;
+  try {
+    const defaultsPayload = {
+      critique_mode: $("#batch-critique-mode").value,
+      max_rounds: Number($("#batch-max-rounds").value),
+      two_step: $("#batch-two-step").checked,
+      auto_prove: !$("#batch-lock-only").checked,
+    };
+    const quorumVal = Number(($("#batch-quorum-input") && $("#batch-quorum-input").value) || 1);
+    if (quorumVal > 1) defaultsPayload.quorum = quorumVal;
+    const arbiterVal = ($("#batch-arbiter-input") && $("#batch-arbiter-input").value.trim()) || "";
+    if (arbiterVal) defaultsPayload.arbiter = arbiterVal;
+    const rawResp = ($("#batch-respondents-input") && $("#batch-respondents-input").value.trim()) || "";
+    if (rawResp) {
+      defaultsPayload.respondents = rawResp
+        .split(/\n+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    const rawRouting = ($("#batch-routing-input") && $("#batch-routing-input").value.trim()) || "";
+    if (rawRouting) {
+      const routing = {};
+      rawRouting
+        .split(/\n+/)
+        .map((s) => s.trim())
+        .filter((s) => s.includes("="))
+        .forEach((line) => {
+          const [cat, targets] = line.split("=", 2);
+          const list = targets
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean);
+          if (cat.trim() && list.length) routing[cat.trim().toUpperCase()] = list;
+        });
+      if (Object.keys(routing).length) defaultsPayload.category_routing = routing;
+    }
+
+    await api("/api/batches", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        items,
+        source: triageMode ? "triage" : "ui",
+        defaults: defaultsPayload,
+      }),
+    });
+    $("#batch-requirements-input").value = "";
+    state.triageResult = null;
+    $("#batch-triage-preview").classList.add("hidden");
+    refreshAllViews();
+  } catch (err) {
+    errEl.textContent = err.message;
+  } finally {
+    $("#batch-create-btn").disabled = false;
+  }
+}
+
+/* -------------------------------------------------------------------------
+ * Review Packets & Scoped Review Links (Phase 3)
+ * ------------------------------------------------------------------------- */
+async function exportReviewPacketUI() {
+  try {
+    const query = state.actor ? `?for=${encodeURIComponent(state.actor)}` : "";
+    const pkt = await api(`/api/review/export${query}`);
+    const blob = new Blob([JSON.stringify(pkt, null, 2) + "\n"], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `witness-review-packet${state.actor ? `-${state.actor}` : ""}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    alert(`Export failed: ${err.message}`);
+  }
+}
+
+async function exportReviewHtmlUI() {
+  try {
+    const query = state.actor
+      ? `?format=html&for=${encodeURIComponent(state.actor)}`
+      : "?format=html";
+    const headers = {};
+    if (state.ownerToken) headers["X-Witness-Owner-Token"] = state.ownerToken;
+    const res = await fetch(`/api/review/export${query}`, { headers });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    const htmlText = await res.text();
+    const blob = new Blob([htmlText], { type: "text/html;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `witness-review-deck${state.actor ? `-${state.actor}` : ""}.html`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    alert(`Offline HTML export failed: ${err.message}`);
+  }
+}
+
+async function importReviewPacketFile(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const packet = JSON.parse(text);
+    const body = { packet };
+    if (state.actor) body.actor = state.actor;
+    const report = await api("/api/review/import", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    alert(
+      `Imported packet: ${report.applied_decisions} decision(s), ${report.applied_resolutions} resolution(s), ${report.stale_skipped.length} stale skipped.`
+    );
+    refreshAllViews();
+  } catch (err) {
+    alert(`Import failed: ${err.message}`);
+  }
+}
+
+async function openShareLinkCard(batchId, batchName) {
+  state.shareBatchId = batchId || null;
+  state.shareBatchName = batchName || null;
+  const card = $("#share-link-card");
+  if (!card) return;
+  card.classList.remove("hidden");
+  $("#share-target-badge").textContent = batchName ? `${batchName} (${batchId})` : "All Inbox";
+  $("#share-created-wrap").classList.add("hidden");
+  await loadReviewTokens();
+}
+
+async function loadReviewTokens() {
+  const list = $("#share-tokens-list");
+  if (!list) return;
+  try {
+    const data = await api("/api/review/tokens");
+    const tokens = (data.tokens || []).filter(
+      (t) => !state.shareBatchId || !t.batch_id || t.batch_id === state.shareBatchId
+    );
+    if (!tokens.length) {
+      list.innerHTML = `<div class="muted small">No active scoped links yet.</div>`;
+      return;
+    }
+    list.innerHTML = tokens
+      .map(
+        (t) => `
+        <div class="token-row">
+          <div>
+            <strong class="mono">${esc(t.respondent.id)}</strong>
+            <span class="badge">${esc(t.respondent.role)}</span>
+            ${t.can_resolve_conflicts ? `<span class="badge concrete">arbiter</span>` : ""}
+            <span class="muted small mono">${esc(t.token.slice(0, 14))}…</span>
+          </div>
+          <button type="button" class="btn btn-ghost btn-sm" data-revoke-token="${esc(t.token)}">Revoke</button>
+        </div>`
+      )
+      .join("");
+  } catch {
+    list.innerHTML = "";
+  }
+}
+
+async function createReviewTokenUI() {
+  const actor = ($("#share-actor-input").value || "").trim();
+  if (!actor) {
+    alert("Enter a Respondent ID first.");
+    return;
+  }
+  try {
+    const expSel = $("#share-expiry-select");
+    const blindChk = $("#share-blind-check");
+    const expiresDays = expSel ? Number(expSel.value) : 7;
+    const res = await api("/api/review/tokens", {
+      method: "POST",
+      body: JSON.stringify({
+        actor,
+        role: ($("#share-role-input").value || "reviewer").trim(),
+        categories: ($("#share-cats-input").value || "").trim(),
+        batch_id: state.shareBatchId,
+        can_resolve_conflicts: Boolean($("#share-arbiter-check").checked),
+        expires_days: expiresDays > 0 ? expiresDays : null,
+        blind_votes: blindChk ? Boolean(blindChk.checked) : true,
+      }),
+    });
+    $("#share-created-wrap").classList.remove("hidden");
+    $("#share-created-url").value = res.url;
+    const prevLink = $("#share-open-preview-link");
+    if (prevLink) prevLink.href = res.url;
+    $("#share-actor-input").value = "";
+    await loadReviewTokens();
+  } catch (err) {
+    alert(`Failed to create link: ${err.message}`);
+  }
+}
+
+async function initReviewMode() {
+  try {
+    const ctx = await api("/api/review/context");
+    if (ctx.scoped) {
+      state.scopedContext = ctx;
+      const resp = ctx.respondent || {};
+      $("#scoped-banner").classList.remove("hidden");
+      $("#scoped-reviewer-label").textContent = `Reviewing as ${resp.display_name || resp.id} (${resp.role || "reviewer"})`;
+      $("#scoped-scope-meta").textContent = ctx.can_resolve_conflicts
+        ? " · Scoped Review Link (Conflict Arbiter)"
+        : " · Scoped Review Link";
+      // Hide admin-only navigation and controls in scoped reviewer mode
+      const composer = $("#composer-card");
+      if (composer) composer.classList.add("hidden");
+      const recentCard = $("#recent-sessions-card");
+      if (recentCard) recentCard.classList.add("hidden");
+      const batchesCard = $("#active-batches-card");
+      if (batchesCard) batchesCard.classList.add("hidden");
+      const batchSidebar = $(".batch-sidebar");
+      if (batchSidebar) batchSidebar.classList.add("hidden");
+      const repoTab = $('.tab[data-tab="repo"]');
+      if (repoTab) repoTab.classList.add("hidden");
+      const packetExp = $("#packet-export-btn");
+      if (packetExp) packetExp.classList.add("hidden");
+      const packetImp = $("#packet-import-btn");
+      if (packetImp) packetImp.classList.add("hidden");
+      const actorWrap = $(".reviewer-actor-wrap");
+      if (actorWrap) actorWrap.classList.add("hidden");
+      const wavesCard = $("#waves-card");
+      if (wavesCard) wavesCard.classList.add("hidden");
+      switchTab("batch");
+      return true;
+    }
+  } catch (err) {
+    if (state.reviewToken) {
+      $("#scoped-banner").classList.remove("hidden");
+      $("#scoped-reviewer-label").textContent = "Invalid or Revoked Review Link";
+      $("#scoped-scope-meta").textContent = ` — ${err.message}`;
+      return true;
+    }
+  }
+  return false;
+}
+
+/* -------------------------------------------------------------------------
+ * Cloud Provider Batch Waves (Phase 4)
+ * ------------------------------------------------------------------------- */
+async function loadWaves(seq = undefined) {
+  const list = $("#waves-list");
+  if (!list) return;
+  try {
+    const data = await api("/api/waves");
+    if (seq !== undefined && seq < state.refreshSeq) return;
+    const waves = data.waves || [];
+    if (!waves.length) {
+      list.innerHTML = `<div class="muted small">No cloud batch waves submitted yet.</div>`;
+      return;
+    }
+    const statusCls = {
+      submitted: "info",
+      running: "info",
+      collected: "verified",
+      failed: "danger",
+      cancelled: "neutral",
+    };
+    list.innerHTML = waves
+      .map((w) => {
+        const isActive = w.status === "submitted" || w.status === "running";
+        const sumTxt = w.summary ? ` · ${esc(JSON.stringify(w.summary))}` : "";
+        return `
+          <div class="token-row">
+            <div>
+              <span class="status-pill ${statusCls[w.status] || "neutral"}">${esc(w.status)}</span>
+              <strong class="mono">${esc(w.id)}</strong>
+              <span class="badge">${esc(w.provider)}</span>
+              <span class="badge">${esc(w.stage)}</span>
+              <span class="muted small mono">${esc(w.model)} · ${(w.items || []).length} item(s)${sumTxt}</span>
+            </div>
+            <div class="toolbar-actions">
+              ${
+                isActive
+                  ? `<button type="button" class="btn btn-primary btn-sm" data-collect-wave="${esc(w.id)}">Collect / Poll</button>
+                     <button type="button" class="btn btn-ghost btn-sm" data-cancel-wave="${esc(w.id)}">Cancel</button>`
+                  : ""
+              }
+            </div>
+          </div>`;
+      })
+      .join("");
+  } catch {
+    // ignore transient poll errors
+  }
+}
+
+async function submitWaveUI() {
+  const btn = $("#wave-submit-btn");
+  if (btn) btn.disabled = true;
+  try {
+    const body = {
+      stage: ($("#wave-stage-select") && $("#wave-stage-select").value) || "auto",
+    };
+    const prov = ($("#wave-provider-select") && $("#wave-provider-select").value) || "";
+    if (prov) body.provider = prov;
+    await api("/api/waves/submit", { method: "POST", body: JSON.stringify(body) });
+    refreshAllViews();
+  } catch (err) {
+    alert(`Wave submit failed: ${err.message}`);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -870,8 +1750,51 @@ document.addEventListener("DOMContentLoaded", () => {
 
   $("#start-interview-btn").addEventListener("click", startInterview);
   $("#cancel-session-btn").addEventListener("click", cancelSession);
-  $("#submit-decisions-btn").addEventListener("click", submitDecisions);
+  if ($("#retry-session-btn")) {
+    $("#retry-session-btn").addEventListener("click", retrySession);
+  }
+  $("#submit-decisions-btn").addEventListener("click", () => submitDecisions(false));
+  if ($("#save-progress-btn")) {
+    $("#save-progress-btn").addEventListener("click", () => submitDecisions(true));
+  }
   $("#submit-ambiguities-btn").addEventListener("click", submitAmbiguities);
+  if ($("#ratify-lock-btn")) {
+    $("#ratify-lock-btn").addEventListener("click", () => submitRatification(true));
+  }
+  if ($("#ratify-redraft-btn")) {
+    $("#ratify-redraft-btn").addEventListener("click", () => submitRatification(false));
+  }
+
+  if ($("#batch-triage-toggle")) {
+    $("#batch-triage-toggle").addEventListener("change", (e) => {
+      const on = e.target.checked;
+      $("#batch-run-triage-btn").classList.toggle("hidden", !on);
+      $("#batch-input-label").textContent = on
+        ? "Feature Specification (Stage 0 will split into pure core + effectful shell)"
+        : "Requirements (separate each function with a blank line)";
+    });
+  }
+  if ($("#batch-run-triage-btn")) {
+    $("#batch-run-triage-btn").addEventListener("click", runBatchTriage);
+  }
+  if ($("#batch-create-btn")) {
+    $("#batch-create-btn").addEventListener("click", createBatchFromUI);
+  }
+  if ($("#inbox-refresh-btn")) {
+    $("#inbox-refresh-btn").addEventListener("click", refreshAllViews);
+  }
+  if ($("#batch-refresh-btn")) {
+    $("#batch-refresh-btn").addEventListener("click", refreshAllViews);
+  }
+  if ($("#batch-prove-all-btn")) {
+    $("#batch-prove-all-btn").addEventListener("click", async () => {
+      await api("/api/batches/run", {
+        method: "POST",
+        body: JSON.stringify({ prove_only: true }),
+      });
+      refreshAllViews();
+    });
+  }
 
   $("#verify-all-btn").addEventListener("click", runRepoVerify);
   $("#copy-md-btn").addEventListener("click", async () => {
@@ -891,6 +1814,78 @@ document.addEventListener("DOMContentLoaded", () => {
     setTimeout(() => (btn.textContent = "Copy"), 1400);
   });
 
+  if ($("#reviewer-actor-input")) {
+    $("#reviewer-actor-input").value = state.actor;
+    $("#reviewer-actor-input").addEventListener("change", (e) => {
+      state.actor = e.target.value.trim();
+      localStorage.setItem("witness-reviewer-actor", state.actor);
+      state.pendingKey = null;
+      refreshAllViews();
+    });
+  }
+  if ($("#scoped-inbox-btn")) {
+    $("#scoped-inbox-btn").addEventListener("click", () => switchTab("batch"));
+  }
+  if ($("#packet-export-btn")) {
+    $("#packet-export-btn").addEventListener("click", exportReviewPacketUI);
+  }
+  if ($("#packet-export-html-btn")) {
+    $("#packet-export-html-btn").addEventListener("click", exportReviewHtmlUI);
+  }
+  const dropzone = $("#packet-dropzone");
+  if (dropzone) {
+    ["dragenter", "dragover"].forEach((ev) => {
+      dropzone.addEventListener(ev, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.add("drag-over");
+      });
+    });
+    ["dragleave", "drop"].forEach((ev) => {
+      dropzone.addEventListener(ev, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.remove("drag-over");
+      });
+    });
+    dropzone.addEventListener("drop", (e) => {
+      const file = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (file) importReviewPacketFile(file);
+    });
+  }
+  if ($("#packet-import-btn") && $("#packet-file-input")) {
+    $("#packet-import-btn").addEventListener("click", () => $("#packet-file-input").click());
+    $("#packet-file-input").addEventListener("change", (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (file) importReviewPacketFile(file);
+      e.target.value = "";
+    });
+  }
+  if ($("#share-close-btn")) {
+    $("#share-close-btn").addEventListener("click", () => $("#share-link-card").classList.add("hidden"));
+  }
+  if ($("#share-create-btn")) {
+    $("#share-create-btn").addEventListener("click", createReviewTokenUI);
+  }
+  if ($("#share-copy-url-btn")) {
+    $("#share-copy-url-btn").addEventListener("click", async () => {
+      await navigator.clipboard.writeText($("#share-created-url").value);
+      const btn = $("#share-copy-url-btn");
+      btn.textContent = "Copied!";
+      setTimeout(() => (btn.textContent = "Copy URL"), 1400);
+    });
+  }
+
+  if ($("#wave-submit-btn")) {
+    $("#wave-submit-btn").addEventListener("click", submitWaveUI);
+  }
+  if ($("#wave-collect-all-btn")) {
+    $("#wave-collect-all-btn").addEventListener("click", async () => {
+      await api("/api/waves/collect", { method: "POST", body: JSON.stringify({}) });
+      refreshAllViews();
+    });
+  }
+
   // Delegated click handlers for dynamic inspect & build buttons
   document.addEventListener("click", (e) => {
     const inspectTarget = e.target.closest("[data-inspect]");
@@ -901,10 +1896,68 @@ document.addEventListener("DOMContentLoaded", () => {
     const buildBtn = e.target.closest("[data-build-dfy]");
     if (buildBtn) {
       triggerRepoBuild(buildBtn.dataset.buildDfy, buildBtn.dataset.target);
+      return;
+    }
+    const openSess = e.target.closest("[data-open-session]");
+    if (openSess) {
+      openSessionInInterview(openSess.dataset.openSession);
+      return;
+    }
+    const retryBtn = e.target.closest("[data-retry-session]");
+    if (retryBtn) {
+      api(`/api/sessions/${retryBtn.dataset.retrySession}/retry`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      }).then(() => refreshAllViews());
+      return;
+    }
+    const runBatchBtn = e.target.closest("[data-run-batch]");
+    if (runBatchBtn) {
+      const proveOnly = runBatchBtn.dataset.proveOnly === "true";
+      api(`/api/batches/${runBatchBtn.dataset.runBatch}/run`, {
+        method: "POST",
+        body: JSON.stringify({ prove_only: proveOnly }),
+      }).then(() => refreshAllViews());
+      return;
+    }
+    const shareBtn = e.target.closest("[data-share-batch]");
+    if (shareBtn) {
+      openShareLinkCard(shareBtn.dataset.shareBatch, shareBtn.dataset.shareName);
+      return;
+    }
+    const revokeBtn = e.target.closest("[data-revoke-token]");
+    if (revokeBtn) {
+      api(`/api/review/tokens/${revokeBtn.dataset.revokeToken}/revoke`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      }).then(() => loadReviewTokens());
+      return;
+    }
+    const collectWaveBtn = e.target.closest("[data-collect-wave]");
+    if (collectWaveBtn) {
+      api(`/api/waves/${collectWaveBtn.dataset.collectWave}/collect`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      }).then(() => refreshAllViews());
+      return;
+    }
+    const cancelWaveBtn = e.target.closest("[data-cancel-wave]");
+    if (cancelWaveBtn) {
+      api(`/api/waves/${cancelWaveBtn.dataset.cancelWave}/cancel`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      }).then(() => refreshAllViews());
     }
   });
 
   loadHealth();
-  loadRepoDashboard();
-  loadSessionsList();
+  initReviewMode().then((isScoped) => {
+    if (!isScoped) {
+      loadRepoDashboard();
+    }
+    refreshAllViews();
+  });
+  setInterval(() => {
+    refreshAllViews();
+  }, 2000);
 });

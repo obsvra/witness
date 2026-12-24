@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="paper">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Witness Review — Stakeholder Decision Deck</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/review.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/static/favicon.svg" class="brand-logo" width="32" height="32" alt="Witness logo" />
+      <div>
+        <div class="brand-title">Witness <span class="brand-tag">REVIEW</span></div>
+        <div class="brand-sub" id="reviewer-meta-line">Stakeholder Decision Harness</div>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <span id="save-status-pill" class="stamp neutral hidden">Draft saved</span>
+      <button id="queue-back-btn" class="btn btn-ghost btn-sm hidden" type="button">
+        All Assigned (<span id="queue-count-num">0</span>)
+      </button>
+      <button id="theme-toggle-btn" class="btn btn-ghost btn-sm" type="button" aria-label="Toggle Paper or Night theme">
+        Night
+      </button>
+      <button id="sign-out-btn" class="btn btn-ghost btn-sm hidden" type="button">
+        Sign Out
+      </button>
+    </div>
+  </header>
+
+  <main class="review-shell">
+    <!-- View 1: Access / Token Prompt / Expired State -->
+    <section id="view-auth" class="card hidden">
+      <p class="eyebrow">Scoped Review Access</p>
+      <h1 id="auth-title">Open Your Review Session</h1>
+      <p id="auth-message" class="muted">
+        Use a scoped review link provided by your team, or paste your review token below.
+      </p>
+      <form id="token-form" class="token-form">
+        <input
+          id="manual-token-input"
+          type="password"
+          class="text-input mono"
+          placeholder="wt_..."
+          autocomplete="off"
+          required
+        />
+        <button class="btn btn-primary" type="submit">Continue to Review</button>
+      </form>
+      <p id="auth-error" class="error-line hidden"></p>
+    </section>
+
+    <!-- View 2: Assigned Sessions Queue -->
+    <section id="view-queue" class="card hidden">
+      <div class="section-head">
+        <div>
+          <p class="eyebrow">Your Review Queue</p>
+          <h1 id="queue-heading">Assigned Items</h1>
+          <p class="muted small">Select an item below to review its verified edge cases and submit your decision.</p>
+        </div>
+        <button id="queue-refresh-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+      </div>
+      <div id="queue-list" class="queue-list"></div>
+    </section>
+
+    <!-- View 3: Decision Deck (awaiting_confirmation) -->
+    <section id="view-deck" class="hidden">
+      <div id="function-context-card" class="card context-card">
+        <div class="context-head">
+          <div>
+            <p class="eyebrow" id="deck-context-eyebrow">Function Under Review</p>
+            <h1 id="deck-method-title">Review</h1>
+          </div>
+          <div class="context-pills">
+            <span id="deck-round-pill" class="stamp neutral">Round 1</span>
+            <span id="deck-progress-pill" class="stamp info">Card 1 of 1</span>
+          </div>
+        </div>
+        <details id="req-details" class="disclosure" open>
+          <summary>Original Business Requirement</summary>
+          <p id="deck-requirement-text" class="req-text"></p>
+          <details id="contract-details" class="disclosure nested hidden">
+            <summary>Inspect Formal Dafny Contract (Optional)</summary>
+            <pre id="deck-contract-code" class="code-block"></pre>
+          </details>
+        </details>
+      </div>
+
+      <article id="active-finding-card" class="card deck-card">
+        <div class="finding-meta-row">
+          <div class="finding-stamps">
+            <span id="card-category-stamp" class="stamp warn">Potential Loophole</span>
+            <span class="stamp verified">Verified by Dafny / Z3</span>
+          </div>
+          <span id="card-counter-label" class="mono small muted">Card 1 of 1</span>
+        </div>
+
+        <h2 id="card-title" class="card-title"></h2>
+        <p id="card-category-subtitle" class="muted small"></p>
+
+        <div class="io-grid">
+          <div class="io-col">
+            <div class="io-heading">Given (Inputs)</div>
+            <table class="io-table" id="card-inputs-table">
+              <tbody></tbody>
+            </table>
+          </div>
+          <div class="io-col io-col-output">
+            <div class="io-heading" id="card-output-heading">Current Draft Allows</div>
+            <div id="card-output-box" class="output-box"></div>
+          </div>
+        </div>
+
+        <div class="rationale-box">
+          <div class="io-heading">Why Witness Flagged This</div>
+          <p id="card-summary-text" class="summary-text"></p>
+          <p id="card-consequence-text" class="consequence-text hidden"></p>
+        </div>
+
+        <div id="card-blind-notice" class="blind-notice hidden"></div>
+        <div id="card-peer-votes" class="peer-votes hidden"></div>
+
+        <div class="decision-controls">
+          <div class="io-heading">Your Decision</div>
+          <p id="card-decision-question" class="decision-question"></p>
+          <div class="verdict-buttons" role="group" aria-label="Decision verdict">
+            <button id="btn-accept" class="verdict-btn verdict-accept" type="button" data-verdict="accept">
+              <span class="v-key">A</span>
+              <span>Yes — Matches My Intent</span>
+            </button>
+            <button id="btn-reject" class="verdict-btn verdict-reject" type="button" data-verdict="reject">
+              <span class="v-key">R</span>
+              <span>No — Change the Spec</span>
+            </button>
+            <button id="btn-defer" class="verdict-btn verdict-defer" type="button" data-verdict="defer">
+              <span class="v-key">D</span>
+              <span>Defer / Ask Team</span>
+            </button>
+          </div>
+
+          <div id="accept-pin-drawer" class="reason-drawer hidden">
+            <label class="field-label" for="accept-pin-checkbox" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+              <input id="accept-pin-checkbox" type="checkbox" />
+              <span id="accept-pin-label">Pin this exact output in the locked spec (prevents alternative valid outputs)</span>
+            </label>
+          </div>
+
+          <div id="reject-drawer" class="reason-drawer hidden">
+            <div class="io-heading">What's wrong with this behavior?</div>
+            <div id="reject-reason-chips" class="reason-chips"></div>
+            <label class="field-label" for="reject-note-input">
+              What should happen instead? <span class="req-star">*required</span>
+            </label>
+            <textarea
+              id="reject-note-input"
+              class="note-textarea"
+              rows="3"
+              placeholder="Explain what the rule should do instead (e.g. 'Round up to 4 cents' or 'Reject orders under $1')."
+            ></textarea>
+            <p id="reject-note-hint" class="error-line hidden"></p>
+          </div>
+
+          <div id="defer-drawer" class="reason-drawer hidden">
+            <div class="io-heading">Why are you deferring this?</div>
+            <div id="defer-reason-chips" class="reason-chips"></div>
+            <label class="field-label" for="defer-note-input">
+              Question or context for the team (optional)
+            </label>
+            <textarea
+              id="defer-note-input"
+              class="note-textarea"
+              rows="2"
+              placeholder="e.g. 'Need finance team to confirm rounding rule before I sign off.'"
+            ></textarea>
+          </div>
+        </div>
+      </article>
+
+      <nav class="deck-footer" aria-label="Card navigation">
+        <div class="nav-arrows">
+          <button id="btn-prev-card" class="btn btn-ghost" type="button">← Previous</button>
+          <div id="card-pips" class="card-pips" role="tablist" aria-label="Card jump list"></div>
+          <button id="btn-next-card" class="btn btn-ghost" type="button">Next →</button>
+        </div>
+        <div class="submit-actions">
+          <button id="btn-save-draft" class="btn btn-ghost" type="button">Save Progress</button>
+          <button id="btn-open-receipt" class="btn btn-primary" type="button" disabled>
+            Review &amp; Submit (<span id="answered-count-label">0 / 0</span>)
+          </button>
+        </div>
+      </nav>
+    </section>
+
+    <!-- View 4: Explicit Sign-Off Summary (Pre-Submit Receipt) -->
+    <section id="view-receipt" class="card hidden">
+      <p class="eyebrow">Confirm Before Submitting</p>
+      <h1 id="receipt-heading">Review Your Decisions</h1>
+      <p class="muted small">
+        Verify each decision below before sending it to Witness. Rejected items send the contract back for redrafting.
+      </p>
+      <div id="receipt-summary-list" class="receipt-list"></div>
+      <div class="receipt-attestation">
+        <p id="receipt-attestation-text" class="small"></p>
+        <div class="receipt-actions">
+          <button id="btn-back-to-deck" class="btn btn-ghost" type="button">← Back to Cards</button>
+          <button id="btn-final-submit" class="btn btn-primary" type="button">Submit Decisions</button>
+        </div>
+        <p id="receipt-error" class="error-line hidden"></p>
+      </div>
+    </section>
+
+    <!-- View 5: Submitted Confirmation -->
+    <section id="view-submitted" class="card hidden">
+      <span class="stamp verified">Decisions Recorded</span>
+      <h1 id="submitted-heading">Thank you — decisions submitted</h1>
+      <p id="submitted-detail" class="muted"></p>
+      <div class="receipt-actions">
+        <button id="submitted-next-btn" class="btn btn-primary hidden" type="button">Review Next Assigned Item →</button>
+        <button id="submitted-queue-btn" class="btn btn-ghost" type="button">Return to Queue</button>
+      </div>
+    </section>
+
+    <!-- View 6: Grounded Zero-Finding Ratification -->
+    <section id="view-ratify" class="card hidden">
+      <div class="finding-meta-row">
+        <span class="stamp info">Sign-Off Required</span>
+        <span id="ratify-round-pill" class="stamp neutral">Round 1</span>
+      </div>
+      <h1 id="ratify-method-title">Confirm &amp; Lock Specification</h1>
+      <p class="muted">
+        Zero edge cases were flagged on this draft. Witness never silently locks behavior without your explicit confirmation.
+      </p>
+      <details class="disclosure" open>
+        <summary>Business Requirement</summary>
+        <p id="ratify-requirement" class="req-text"></p>
+      </details>
+      <div id="ratify-examples-wrap" class="hidden">
+        <div class="io-heading">Examples Already Confirmed in Prior Rounds</div>
+        <div id="ratify-examples-list" class="examples-list"></div>
+      </div>
+      <details id="ratify-contract-details" class="disclosure hidden">
+        <summary>Inspect Formal Dafny Contract (Optional)</summary>
+        <pre id="ratify-contract-code" class="code-block"></pre>
+      </details>
+      <div class="reason-drawer">
+        <label class="field-label" for="ratify-note-input">
+          Note or requested change (required if requesting a redraft)
+        </label>
+        <textarea id="ratify-note-input" class="note-textarea" rows="2" placeholder="Optional sign-off note, or explain what needs to change..."></textarea>
+        <p id="ratify-error" class="error-line hidden"></p>
+      </div>
+      <div class="receipt-actions">
+        <button id="btn-ratify-redraft" class="btn btn-ghost" type="button">Request Redraft</button>
+        <button id="btn-ratify-approve" class="btn btn-primary" type="button">Confirm &amp; Lock Specification</button>
+      </div>
+    </section>
+
+    <!-- View 7: Upfront Clarifications (awaiting_ambiguities) -->
+    <section id="view-ambiguities" class="card hidden">
+      <p class="eyebrow">Upfront Clarifications</p>
+      <h1 id="ambig-heading">Clarify Requirements Before Drafting</h1>
+      <p id="ambig-requirement" class="req-text muted"></p>
+      <div id="ambig-list" class="ambig-list"></div>
+      <p id="ambig-error" class="error-line hidden"></p>
+      <div class="receipt-actions">
+        <button id="btn-submit-ambig" class="btn btn-primary" type="button">Submit Clarifications</button>
+      </div>
+    </section>
+
+    <!-- View 8: Arbiter Conflict Resolution -->
+    <section id="view-conflicts" class="card hidden">
+      <p class="eyebrow">Arbiter Decision Required</p>
+      <h1 id="conflict-heading">Resolve Reviewer Disagreement</h1>
+      <p class="muted small">
+        Reviewers submitted opposing verdicts on these verified edge cases. Choose the binding outcome.
+      </p>
+      <div id="conflict-list" class="conflict-list"></div>
+      <p id="conflict-error" class="error-line hidden"></p>
+      <div class="receipt-actions">
+        <button id="btn-submit-conflicts" class="btn btn-primary" type="button">Submit Binding Resolutions</button>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/review.js"></script>
+</body>
+</html>

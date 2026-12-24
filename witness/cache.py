@@ -52,6 +52,16 @@ class CacheEntry:
     spec_hash: str | None = None
     impl_hash: str | None = None
     toolchain_hash: str | None = None
+    rechecked_from_toolchain: str | None = None
+
+
+@dataclass(frozen=True)
+class RecheckResult:
+    """Outcome of a Tier-1 fast-recheck attempt after a toolchain change."""
+
+    passed: bool
+    entry: CacheEntry
+    previous_toolchain_hash: str
 
 
 def _toolchain_fingerprint(lock_path: Path, dafny_bin: Path | str | None = None) -> str:
@@ -76,7 +86,7 @@ def compute_hashes(
     When `spec_path` (e.g. `specs/<Name>.locked.json`) is given, spec and
     implementation are hashed separately so a spec-only or impl-only edit is
     distinguishable. Transitive local `include "..."` files are folded into
-    `impl_hash`. When omitted, falls back to hashing `dfy_path` for both.
+    `impl_hash`. When omitted, falls back to hashing `impl` for both.
     """
     impl_hasher = hashlib.sha256()
     impl_hasher.update(Path(dfy_path).read_bytes())
@@ -119,7 +129,81 @@ def load(cache_dir: Path, key: str) -> CacheEntry | None:
     path = _entry_path(cache_dir, key)
     if not path.exists():
         return None
-    return CacheEntry(**json.loads(path.read_text()))
+    data = json.loads(path.read_text())
+    known = {f.name for f in CacheEntry.__dataclass_fields__.values()}
+    return CacheEntry(**{k: v for k, v in data.items() if k in known})
+
+
+def find_near_hit(cache_dir: Path, spec_hash: str, impl_hash: str) -> CacheEntry | None:
+    """Return an existing ``VERIFIED`` entry sharing ``(spec_hash, impl_hash)`` under a different toolchain."""
+    if not cache_dir.exists():
+        return None
+    known = {f.name for f in CacheEntry.__dataclass_fields__.values()}
+    for candidate in sorted(cache_dir.glob("*.json")):
+        if candidate.name == "repo-state.json":
+            continue
+        try:
+            data = json.loads(candidate.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or "verdict" not in data:
+            continue
+        if (
+            data.get("spec_hash") == spec_hash
+            and data.get("impl_hash") == impl_hash
+            and data.get("verdict") == "VERIFIED"
+        ):
+            return CacheEntry(**{k: v for k, v in data.items() if k in known})
+    return None
+
+
+def recheck_proof_artifact(
+    dfy_path: Path,
+    cache_dir: Path,
+    *,
+    spec_path: Path | None = None,
+    lock_path: Path = DEFAULT_TOOLCHAIN_LOCK,
+    verify_fn=verify,
+) -> RecheckResult | None:
+    """Tier-1 fast-recheck when only the toolchain hash changed for an already-verified proof.
+
+    Returns ``None`` if no prior ``VERIFIED`` entry matches ``(spec_hash, impl_hash)``
+    or if the toolchain hash matches already; otherwise runs ``verify_fn(dfy_path)``
+    without invoking any LLM synthesis/repair and returns a ``RecheckResult``.
+    """
+    spec_hash, impl_hash, toolchain_hash = compute_hashes(
+        dfy_path, spec_path=spec_path, lock_path=lock_path
+    )
+    if spec_path is not None:
+        locked = load_locked_spec(spec_path)
+        bind = check_contract_binding(Path(dfy_path).read_text(encoding="utf-8"), locked)
+        if not bind.matched:
+            drift_entry = CacheEntry(
+                verdict="SPEC_DRIFT",
+                failed_check="; ".join(bind.violations),
+                spec_hash=spec_hash,
+                impl_hash=impl_hash,
+                toolchain_hash=toolchain_hash,
+            )
+            return RecheckResult(passed=False, entry=drift_entry, previous_toolchain_hash="")
+    near = find_near_hit(cache_dir, spec_hash, impl_hash)
+    if near is None or near.toolchain_hash == toolchain_hash:
+        return None
+
+    prev_tc = near.toolchain_hash or ""
+    verify_result = verify_fn(dfy_path)
+    if verify_result.passed:
+        key = hashlib.sha256(f"{spec_hash}|{impl_hash}|{toolchain_hash}".encode()).hexdigest()[:16]
+        entry = CacheEntry(
+            verdict="VERIFIED",
+            spec_hash=spec_hash,
+            impl_hash=impl_hash,
+            toolchain_hash=toolchain_hash,
+            rechecked_from_toolchain=prev_tc,
+        )
+        store(cache_dir, key, entry)
+        return RecheckResult(passed=True, entry=entry, previous_toolchain_hash=prev_tc)
+    return RecheckResult(passed=False, entry=near, previous_toolchain_hash=prev_tc)
 
 
 def store(cache_dir: Path, key: str, entry: CacheEntry) -> None:
@@ -177,13 +261,16 @@ def get_or_verify(
     if cached and cached.verdict == "UNKNOWN" and cached.retries_used >= UNKNOWN_RETRY_BUDGET:
         return cached, True
 
+    near = find_near_hit(cache_dir, spec_hash, impl_hash)
     verify_result = verify(dfy_path)
     if verify_result.passed:
+        rechecked_from = near.toolchain_hash if (near and near.toolchain_hash != toolchain_hash) else None
         entry = CacheEntry(
             verdict="VERIFIED",
             spec_hash=spec_hash,
             impl_hash=impl_hash,
             toolchain_hash=toolchain_hash,
+            rechecked_from_toolchain=rechecked_from,
         )
     elif verify_result.timed_out:
         retries_used = (cached.retries_used + 1) if cached else 0

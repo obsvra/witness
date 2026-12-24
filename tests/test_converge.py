@@ -123,11 +123,11 @@ def _tax_mock_verifier(spec: DraftSpec, finding: Finding) -> Finding:
 
 class TestFeedbackCaptureAndFiltering(unittest.TestCase):
     def test_collect_feedback_records_note_in_decision_and_jsonl(self):
-        prev = os.environ.get("WITNESS_LOG_CONFIRMATIONS")
-        os.environ["WITNESS_LOG_CONFIRMATIONS"] = "true"
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                log_path = Path(tmp) / "confirmations.jsonl"
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "confirmations.jsonl"
+            prev_log = os.environ.get("WITNESS_LOG_CONFIRMATIONS")
+            os.environ["WITNESS_LOG_CONFIRMATIONS"] = "true"
+            try:
                 result = confirm_findings(
                     PROGRESSIVE_TAX_SPEC,
                     [MARGINAL_10001_FINDING],
@@ -140,11 +140,11 @@ class TestFeedbackCaptureAndFiltering(unittest.TestCase):
                 self.assertEqual(result.decisions[0].note, "Should be cliff-style: flat 20% on full income")
                 record = json.loads(log_path.read_text().splitlines()[0])
                 self.assertEqual(record["note"], "Should be cliff-style: flat 20% on full income")
-        finally:
-            if prev is None:
-                os.environ.pop("WITNESS_LOG_CONFIRMATIONS", None)
-            else:
-                os.environ["WITNESS_LOG_CONFIRMATIONS"] = prev
+            finally:
+                if prev_log is None:
+                    os.environ.pop("WITNESS_LOG_CONFIRMATIONS", None)
+                else:
+                    os.environ["WITNESS_LOG_CONFIRMATIONS"] = prev_log
 
     def test_filter_skips_nitpicks_and_already_accepted_duplicates(self):
         nitpick = Finding(

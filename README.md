@@ -86,14 +86,14 @@ witness draft \
   --build-target py
 ```
 
-Then assert your existing implementation agrees with the verified oracle across boundary and synthetic inputs:
-```python
-from app.billing import split_payment as prod_split_payment
-from dist.verified.split_payment import split_payment as verified_oracle
-
-def test_matches_verified_oracle():
-    for total_cents, recipients in [(100, 3), (2, 5), (0, 4)]:
-        assert prod_split_payment(total_cents, recipients) == verified_oracle(total_cents, recipients)
+Then generate and run a verified oracle suite against your existing implementation (`--mode exact` or `--mode contract` for relational specs with multiple valid outputs, supporting `--cases-jsonl` synthetic input suites):
+```bash
+witness oracle src/split_payment.dfy \
+  --sut app/billing.py:split_payment \
+  --spec specs/SplitPayment.locked.json \
+  --mode contract \
+  --target py \
+  --run
 ```
 
 *(Prefer importing the compiled verified implementation directly in production instead? Use it just like any standard Python or TypeScript package — see the targets below.)*
@@ -102,7 +102,7 @@ def test_matches_verified_oracle():
 
 ## One Verified Proof → Seven Host-Language Targets
 
-`witness build` runs anti-cheat checks and full Dafny verification (**never `--no-verify`**) before emitting clean, idiomatic host-language packages — including **algebraic `datatype`s** (enums, records, tagged sums) and **tuples**:
+`witness build` runs anti-cheat checks and full Dafny verification (**never `--no-verify`**) before emitting clean, idiomatic host-language packages — including **algebraic `datatype`s** (enums, records, tagged sums) and **tuples**. Fixed-width native targets (`go`, `cs`, `rs` + C-ABI `abort()`, `java`) fail closed on signed 64-bit overflow and negative `nat` inputs; JS/TS wrappers fail closed with `RangeError` outside `[Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]`; Python, JVM bundles, and .NET bundles preserve arbitrary precision. Every manifest and signed build attestation embeds machine-readable `trusted_computing_base` metadata (see [`docs/WHAT_VERIFIED_MEANS.md`](docs/WHAT_VERIFIED_MEANS.md)):
 
 | Target | Command | Output | Runtime / Dependencies |
 |---|---|---|---|
@@ -138,14 +138,18 @@ PostTransactionResult r = witness_post_transaction(1000, -2001); // r.item_0 == 
 |---|---|
 | `witness ui [--port 7860] [--no-open]` | Zero-dependency local web UI (`127.0.0.1`) for interactive adversarial interviews (Accept/Reject edge-case cards) and the incremental repo verification dashboard. |
 | `witness triage "<feature spec>"` | **Stage 0:** Separates a messy requirement into pure **Verifiable Core** components vs. **Effectful Shell** boundaries. |
-| `witness draft "<requirement>"` | **Stages 1–6:** Closed-loop draft, soundness gates, concrete/Z3 symbolic critique (`--critique-mode hybrid`), interactive confirmation/redraft, spec lock, proof synthesis, optional `--two-step`, `--export-tests`, `--build-target`. |
+| `witness draft "<requirement>"` | **Stages 1–6:** Closed-loop draft, soundness gates, concrete/Z3 symbolic critique (`--critique-mode hybrid`), interactive confirmation/redraft (`p` pins an accepted exact output into locked `ensures`), spec lock, proof synthesis, optional `--two-step`, `--pin-examples`, `--export-tests`, `--build-target`. |
+| `witness oracle <file.dfy> --sut <target> [--mode exact\|contract] [--target py\|ts] [--cases-jsonl <path>] [--run]` | Generates (and optionally executes) a differential or contract-checking test suite comparing an existing production function against a verified Witness oracle. |
+| `witness diff <old> <new> [--git-ref <ref>] [--format text\|markdown\|json]` | Extracts constructively verified Z3 distinguishing examples (`new_allows`, `old_allows`, `precondition_widened`, `precondition_narrowed`) between two locked specs for PR review. |
+| `witness batch <create\|add\|list\|status\|run\|retry\|submit\|collect>` | Manages durable asynchronous multi-requirement verification batches and cloud batch waves. |
+| `witness review <export\|import\|link\|tokens\|resolve>` | Exports/imports portable JSON packets or zero-dependency offline single-file HTML review decks (`--format html`, SHA-256 checksummed response JSON), and manages scoped expiring `/review` web links. |
 | `witness verify <file.dfy> [--spec specs/<Name>.locked.json]` | Verifies with a content-addressed cache and disambiguates failures into `REFUTED` (concrete counterexample, exit `1`) vs. `UNKNOWN` (prover gap, exit `2`). |
 | `witness verify --all [--manifest witness.toml] [--format text\|markdown\|json]` | **Incremental repo/CI gate:** verifies all functions in topological order with `depgraph` transitive invalidation; unchanged functions hit cache in `0.00s` with zero LLM calls. |
 | `witness build <file.dfy> --target py\|js\|ts\|go\|cs\|rs\|java [--signing-key <pem>]` | Anti-cheat check + full proof verification + idiomatic host-language package export, with optional Sigstore v0.3 build provenance (`witness attest-verify`). |
 | `witness bundle <files...> --runtime jvm\|dotnet --out <dir> --signing-key <pem> [--mutation-check]` | Emits a **Verified JVM or .NET Bundle v1** (`code.jar` / `code.dll` + `witness-manifest.json` + Sigstore v0.3 `bundle.sigstore.json` + optional `triage.json`), `cosign`-verifiable with purity attestations, `pre*`/`post*` checkers, and optional signed W-2 mutation scores — see [`docs/BUNDLE_FORMAT.md`](docs/BUNDLE_FORMAT.md). |
 | `witness mutate <file.dfy> [--spec specs/<Name>.locked.json] [--mode impl\|spec\|both]` | Deterministically measures **Spec Tightness** (impl mutants killed by Dafny) and **Testimony Coverage** (spec boundary mutants killed by confirmed interview examples), synthesizing concrete Z3 distinguishing inputs for survivors. |
 | `witness statement <bundle_or_attestation> [--public-key <pub.pem>] [--format html\|md]` | Generates a one-page print-ready **Witness Statement** audit memo covering proven contracts, confirmed human edge-case decisions, excluded effectful shell (`triage.json`), purity scan, SHA-256 digests, and `cosign` re-verification commands. |
-| `witness testgen <file.dfy> [--mode Block\|Path\|InlinedBlock]` | Exports a standalone Dafny `{:test}` boundary test suite via `dafny generate-tests`. |
+| `witness testgen <file.dfy> [--spec specs/<Name>.locked.json] [--mode Block\|Path\|InlinedBlock]` | Exports a standalone Dafny `{:test}` boundary test suite (including `WitnessPinnedExample_N` tests for pinned confirmed examples). |
 
 ---
 
