@@ -8,47 +8,60 @@ No LLM output is ever trusted as a proof, and no human is ever asked to read for
 
 ---
 
-## 1. End-to-End Pipeline (Stages 0–7)
+## 1. End-to-End Pipeline (Stages 0–8)
 
 ```mermaid
 flowchart TD
   S0["Stage 0: Triage\nIsolate pure Verifiable Core vs Effectful Shell"]
-  S1["Stage 1: Contract Synthesis\nPlain English -> Dafny spec (+ optional --two-step ontology lock)"]
+  S1["Stage 1: Contract Synthesis\nPlain English -> DraftSpec / SpecIR (+ optional --two-step ontology lock)"]
   G1["Deterministic Soundness Gates\nAnti-cheat AST/text scan · Dafny type/framing check · Constructive NonVacuous()"]
   S2["Stage 2: Adversarial Critique\nConcrete examples + Z3 Symbolic AdversaryAttack (--extract-counterexample)"]
   G2["Mechanical Verification Gate\nConfirmAttack() / CheckCandidate() proves every edge case is genuinely possible"]
-  S3["Stage 3: Human Confirmation\nPlain-English Accept/Reject cards in CLI or witness ui (with optional notes)"]
-  S4["Stage 4: Spec Lock\nImmutable SHA-256 specs/<Name>.locked.json + decision audit trail"]
+  S3["Stage 3: Human Confirmation & User Harness\nCLI / witness ui / offline HTML / scoped /review probe sandbox"]
+  S4["Stage 4: Versioned Spec Lock & Auth\nspecs/<Name>.locked.json (spec_ir + lineage + optional Ed25519/P-256 sigs)"]
   Bind["Bind Stage\nMechanical contract match (SPEC_DRIFT exit 4)"]
-  S6["Stage 6: Proof Construction\nLLM-guided implementation + loop invariants verified by Dafny/Z3"]
-  S57["Stages 5 & 7: Incremental CI & Multi-Language Export\n4-part depgraph cache · REFUTED/UNKNOWN disambiguation · 7 compiled targets"]
+  S5["Stage 5: Backend Lowering\nwitness/backends/ (Dafny primary · WhyML parked · Verus experimental)"]
+  S6["Stage 6: Proof Construction\nPluggable ProofSynthesizer + anti-cheat, dafny audit & Bind"]
+  S78["Stages 7 & 8: CI, Oracle, Diff & Bundles\n4-part cache · witness oracle · witness diff · 7 fail-closed targets · Sigstore bundles"]
 
   S0 --> S1 --> G1 --> S2 --> G2 --> S3
   S3 -- "Any rejected\n(bounded redraft + regression gate)" --> S1
-  S3 -- "All accepted" --> S4 --> Bind --> S6 --> S57
+  S3 -- "All accepted" --> S4 --> Bind --> S5 --> S6 --> S78
 ```
 
 ### Stage Details
 - **Stage 0 — Triage (`witness/triage.py`):** Separates a messy product requirement into pure, narrow-contract **Verifiable Core** components (arithmetic, state transitions, invariants, permissions) versus **Effectful Shell** boundaries (HTTP, databases, retries, UI).
 - **Stage 1 — Spec Synthesis & Soundness Gates (`witness/draft.py`, `witness/ontology.py`, `witness/sanity_gate.py`, `witness/syntax_gate.py`):**
-  - Translates natural language into a formal Dafny specification (with optional `--two-step` ontology extraction that locks algebraic `datatype`s and resolves upfront ambiguities before contract synthesis).
-  - Runs deterministic **anti-cheat checks** banning `assume`, `{:axiom}`, `{:verify false}`, `{:extern}`, `expect`, and `requires false`.
+  - Translates natural language into a formal specification (with optional `--two-step` ontology extraction that locks algebraic `datatype`s and resolves upfront ambiguities before contract synthesis).
+  - Runs deterministic **anti-cheat checks** banning `assume`, `{:axiom}`, `{:verify false}`, `{:only}`, `{:extern}`, `expect`, and `requires false` on Dafny (plus WhyML `assume`/`admit`/`axiom` and Verus `assume(`/`admit(`/`#[verifier::external*]`/`#[verifier::axiom]`).
   - Runs **constructive non-vacuity checks** (`IsVacuous` + Z3 `--extract-counterexample` → `lemma NonVacuous()`) so preconditions cannot silently degenerate to `false`.
 - **Stage 2 — Cross-Model Concrete & Symbolic Adversarial Critique (`witness/critique.py`, `witness/symbolic_critique.py`):**
   - **Concrete critique:** proposes concrete `(inputs, output)` edge cases and checks each mechanically against the spec before showing it to the user.
   - **Z3 symbolic critique:** translates critic attack predicates into `lemma AdversaryAttack(...)` with `ensures !(attack_predicate)`, extracts concrete counterexamples via `dafny verify --extract-counterexample`, and constructively re-verifies every extracted witness via `lemma ConfirmAttack()`.
   - **Hybrid mode (`--critique-mode hybrid`):** combines both passes and deduplicates overlapping findings across critics.
-- **Stage 3 — Bounded Closed-Loop Confirmation (`witness/confirm.py`, `witness/converge.py`, `witness/ui.py`):**
-  - Surfaces only mechanically verified edge cases in plain English (`Calling PostTransaction(balance=10, amount=-35) returns (true, -35)`).
-  - Rejections capture optional natural-language notes and trigger an automatic redraft; a deterministic **regression gate** checks that revised specs preserve previously accepted examples while excluding rejected ones (adapting cleanly when a user explicitly changes units/representations such as dollars → cents).
-- **Stage 4 — Spec Lock (`witness/lock.py`):** Writes an immutable, content-hashed `specs/<Name>.locked.json` recording the canonical contract and all confirmation decisions.
+- **Stage 3 — Human Confirmation & User Harness (`witness/confirm.py`, `witness/converge.py`, `witness/ui.py`, `witness/review.py`, `witness/review_html.py`, `witness/probe.py`, `witness/presenter.py`, `witness/webhooks.py`):**
+  - Surfaces only mechanically verified edge cases in plain English (with thread-safe grounded presenter caching in `presenter.py`), flagging relational non-uniqueness (`check_output_uniqueness` → `"may return"`).
+  - Supports **Accept / Reject / Defer**, optional natural-language notes, and **pinning exact outputs** (`p`/`pin` in CLI, checkbox in UI, or `--pin-examples`) into locked `ensures` clauses and `WitnessPinnedExample_N` `{:test}` checks.
+  - Rejections trigger bounded redrafts with a deterministic **regression gate** preserving previously accepted examples while excluding rejected ones.
+  - Supports multi-stakeholder asynchronous workflows:
+    - **Scoped `/review` links** with expiring tokens, blind voting, and an interactive **read-only Z3/Dafny probe sandbox** (`POST /api/review/probe`) so stakeholders can test custom inputs against the candidate contract before voting.
+    - **Air-gapped single-file offline HTML decks** (`witness review export --format html`) with zero external network requests and pure-JS SHA-256 checksummed response JSON verified fail-closed on import.
+    - **Orchestrator Overview matrix** (owner-only `GET /api/review/overview`) covering stakeholder progress, deferred questions, and side-by-side arbiter conflict resolution.
+    - **Opt-in HMAC-SHA256 webhooks** (`WITNESS_WEBHOOK_URL`, `X-Witness-Signature-256`, off by default).
+- **Stage 4 — Versioned Spec Lock & Reviewer Auth (`witness/lock.py`, `witness/reviewer_auth.py`):**
+  - Writes plain, diffable, content-hashed `specs/<Name>.locked.json` containing the canonical contract, confirmation decisions, serialized typed `spec_ir`, and version lineage (`spec_version`, `previous_spec_hash`, `history[]`). `write_locked_spec()` automatically preserves prior lineage on edits, and `witness spec-history` reports history plus impacted downstream dependents from `depgraph`.
+  - Optional per-reviewer cryptographic signatures (Ed25519 / ECDSA P-256 via `witness review sign`) can be verified against a pinned key registry on import (`--reviewer-keys <path> --require-signed`).
 - **Bind Stage (`witness/contract_bind.py`):** Mechanically verifies that `.dfy` implementations match the exact locked datatypes, parameters, returns, `requires`, and `ensures` in `specs/<Name>.locked.json` (re-checked on `verify`, `build`, and `bundle`, failing closed with `SPEC_DRIFT` exit `4`). See [`docs/WHAT_VERIFIED_MEANS.md`](WHAT_VERIFIED_MEANS.md) for full guarantees and the Trusted Computing Base.
-- **Stage 6 — Proof Construction (`witness/implement.py`):** Iteratively synthesizes an implementation body and helper lemmas until Dafny/Z3 proves every obligation with zero cheating constructs (`assume`/`{:axiom}`/`requires false` banned, plus fail-closed `dafny audit`).
-- **Stages 5 & 7 — Incremental CI, Disambiguation & Multi-Language Build (`witness/repo_verify.py`, `witness/depgraph.py`, `witness/cache.py`, `witness/fuzz.py`, `witness/build.py`, `witness/build_native.py`, `witness/testgen.py`):**
+- **Stage 5 — Typed Spec IR & Backend Lowering (`witness/spec_ir.py`, `witness/backends/`):** Lowers the backend-neutral typed `SpecIR` into target prover syntax (see §3 below).
+- **Stage 6 — Pluggable Proof Construction (`witness/implement.py`, `witness/backends/synthesizers.py`):** Iteratively synthesizes an implementation body and helper lemmas until the backend's §0 trust gates (`anti-cheat`, fail-closed `dafny audit`, contract binding) and prover pass. External engines (e.g. DafnyPro, custom LLM loops) plug in via `ProofSynthesizer` / `CandidateCallbackSynthesizer` behind the exact same §0 gates.
+- **Stages 7 & 8 — Incremental CI, Oracle, Spec Diff, Host Boundaries & Bundles (`witness/repo_verify.py`, `witness/depgraph.py`, `witness/cache.py`, `witness/fuzz.py`, `witness/oracle.py`, `witness/spec_diff.py`, `witness/clarify.py`, `witness/build.py`, `witness/build_native.py`, `witness/bundle.py`, `witness/statement.py`, `witness/testgen.py`):**
   - **4-part content-addressed cache** `(spec_hash, impl_hash, dep_hash, toolchain_hash)` with topological ordering, transitive local `include "..."` / `depends_on` invalidation (`witness verify --all`), `dafny_binary_fingerprint`, and Tier-1 proof artifact recheck across toolchain bumps.
-  - **Honest verdict disambiguation:** failed proofs are tested against a subprocess-isolated contract checker (`fuzz.py`) to separate **`REFUTED`** (real bug with concrete counterexample, exit `1`) from **`UNKNOWN`** (prover/invariant gap, exit `2`) and fail-closed **`ERROR`** (`exit 3`), never conflating them.
-  - **Verified host-language compilation (`witness build`):** refuses cheating, spec-drifted, or unproven code (never passes `--no-verify`) and emits idiomatic libraries across all **7 targets** (**Python, TypeScript, JavaScript, Rust + C-ABI `.h`, C#/.NET, Go, Java 17+**) with algebraic `datatype` and tuple marshalling.
-  - **Signed JVM & .NET Bundles (`witness bundle`, [`docs/BUNDLE_FORMAT.md`](BUNDLE_FORMAT.md)):** packages unmodified Dafny-compiled bytecode (`code.jar` / `code.dll`), a machine-readable contract manifest (`witness-manifest.json`) with explicit `exports`, per-function `verdict` / `locked_spec_hash`, `pre*`/`post*` boolean checkers, and bytecode purity attestations (`no_io`, `no_clock`, `no_threads`, `no_random`), a **Sigstore Bundle v0.3** (`bundle.sigstore.json`, DSSE + in-toto Statement v1, verifiable via `cosign` or pure JDK 17+), and optional `triage.json` handoff metadata.
+  - **Honest verdict disambiguation:** failed proofs are tested against a subprocess-isolated contract checker (`fuzz.py`) to separate **`REFUTED`** (real bug with concrete counterexample, exit `1`) from **`UNKNOWN`** (prover/invariant gap, exit `2`), fail-closed **`ERROR`** (exit `3`), and **`SPEC_DRIFT`** (exit `4`).
+  - **Verified test oracle (`witness oracle`):** generates (and optionally runs with `--run`) differential (`--mode exact`) and contract (`--mode contract`) suites against existing Python or TS/JS production code, supporting `--cases-jsonl` synthetic input suites.
+  - **PR spec diff (`witness diff`):** extracts constructively verified Z3 distinguishing examples (`new_allows`, `old_allows`, `precondition_widened`, `precondition_narrowed`) between two locked specs or against `--git-ref <ref>`.
+  - **Verified host-language compilation (`witness build`) & fail-closed boundaries:** refuses cheating, spec-drifted, or unproven code (never passes `--no-verify`) across all **7 targets** (`py`, `ts`, `js`, `go`, `cs`, `rs` + C-ABI `.h`, `java`). Fixed-width 64-bit native targets trap overflow and negative `nat` inputs (C-ABI invokes `std::process::abort()` via `catch_unwind`), and JS/TS traps outside `[Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]` (`±(2^53 - 1)`) with `RangeError`. Python, JVM bundles, and .NET bundles preserve arbitrary precision. Manifests and build attestations embed structured `trusted_computing_base` metadata.
+  - **Signed JVM & .NET Bundles (`witness bundle`, [`docs/BUNDLE_FORMAT.md`](BUNDLE_FORMAT.md)):** packages unmodified Dafny-compiled bytecode (`code.jar` / `code.dll`), `witness-manifest.json`, bytecode purity attestations, optional `triage.json`, optional human-edited **`clarified-requirement.json`** (`witness clarify`, strictly `is_proven: false`), optional signed W-2 mutation scores (`--mutation-check`), and a **Sigstore Bundle v0.3** (`bundle.sigstore.json`).
+  - **Witness Statement (`witness statement`):** generates a one-page HTML or Markdown audit memo explicitly distinguishing cryptographically **signed reviewers** from unsigned manifest labels and rendering any bundled `clarified-requirement.json` side-by-side under `HUMAN-EDITED DRAFT · NOT FORMALLY PROVEN`.
 
 ---
 
@@ -99,9 +112,14 @@ Strict schema decoding guarantees JSON formatting, not semantic soundness. Placi
 
 ---
 
-## 3. Swappable Verification Backends
+## 3. Typed Spec IR & Pluggable Verification Backends
 
-The core pipeline is intended to decouple upstream intent confirmation from any single theorem prover (`DraftSpec` currently uses Dafny syntax strings directly, with backend selection threaded via `backend: str` as an interim seam):
-- **Dafny 4.11.0 + Z3 4.12.1 (Primary):** Full end-to-end support across all stages, `Bind`, `witness ui`, incremental CI caching, `dafny generate-tests`, signed JVM/.NET bundles, and all 7 host-language targets.
-- **WhyML / Why3 (Parked — Intentional):** Parallel-track prototype across `witness/verifier_whyml.py`, `witness/cache_whyml.py`, `witness/fuzz_whyml.py`, and `backend="whyml"` hooks in drafting, syntax gating, and critique (lacks Stage 6, build/export, and CI coverage). Intentionally parked while the Dafny-first product experience and trust hardening stabilize; skipped in standard CI on purpose.
-- **Planned v1.0 Direction:** Extracting a unified `witness/backends/` Spec IR protocol and adding pluggable proof synthesis + backends (such as **Verus** and resumed **Why3**), maintaining all 7 build targets while staggering target implementations across newly swapped-in backends.
+`witness/spec_ir.py` provides a JSON-serializable, backend-neutral typed contract IR (`SpecIR`: `IntType`, `NatType`, `BoolType`, `RealType`, `StringType`, `SeqType`, `TupleType`, `NamedType`, datatypes, helpers, and contract clauses) with canonical SHA-256 hashing, conservative cross-prover expression translation, lossless `DraftSpec` adapters, and backend lowerers for **Dafny**, **WhyML**, and **Verus**. `LockedSpec` stores `spec_ir` alongside `spec_text`.
+
+`witness/backends/` wraps prover verification and Stage [6] synthesis behind unified `ProverBackend` and `ProofSynthesizer` interfaces that enforce §0 trust checks before trusting any prover verdict (inspect live with `witness backends [--format json]`):
+
+| Backend | Status | Build Targets (Staggered) | Trust Gates & Capabilities |
+|---|---|---|---|
+| **Dafny 4.11.0 + Z3 4.12.1** (`dafny`) | `primary` | `py`, `js`, `ts`, `go`, `cs`, `rs`, `java` | Full pipeline, `dafny audit`, contract binding (`SPEC_DRIFT`), Z3 symbolic critique, proof synthesis, `{:test}` export, signed JVM/.NET bundles. |
+| **WhyML / Why3** (`whyml`) | `parked` | `()` *(none yet)* | Parked while Dafny-first experience stabilizes; enforces WhyML anti-cheat (`assume`/`admit`/`axiom`/`requires { false }`), contract binding, and fail-closed missing-`why3` handling (exit `3`). |
+| **Verus** (`verus`) | `experimental` | `("rs",)` *(intent only)* | IR lowering (`verus! { ... }`) and Verus anti-cheat gate (`assume(`/ `admit(` / `#[verifier::external*]` / `#[verifier::axiom]`); fails closed (exit `3`) when local `verus` binary is absent. |

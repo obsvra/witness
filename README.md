@@ -199,7 +199,8 @@ Measured baseline on the 12-case corpus:
 
 ## Documentation & Policies
 
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Pipeline stages, soundness gates, Bind stage, incremental caching, and backend architecture.
+- [`docs/COOKBOOK.md`](docs/COOKBOOK.md) — Copy-paste recipes: verified test oracle, air-gapped signed signoff, PR spec diffs, and signed JVM/.NET bundles.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Pipeline stages, soundness gates, Bind stage, User Harness, typed Spec IR, pluggable backends, and incremental caching.
 - [`docs/WHAT_VERIFIED_MEANS.md`](docs/WHAT_VERIFIED_MEANS.md) — Guarantee scope, Trusted Computing Base (TCB), and fail-closed CI exit codes.
 - [`docs/BUNDLE_FORMAT.md`](docs/BUNDLE_FORMAT.md) — Open standard specification for Verified Bundles (JVM & .NET) and build provenance attestations (Sigstore v0.3 + in-toto v1 + JSON Schemas in [`schemas/`](schemas/)).
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Current contribution policy (PRs open for `evals/` gated on review; core `witness/` PRs paused while backend interfaces stabilize toward v1.0).
