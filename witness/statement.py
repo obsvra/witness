@@ -194,6 +194,23 @@ def _collect_bundle_context(
             }
         )
 
+    clarified_data: dict[str, Any] | None = None
+    clarified_rel = manifest.get("clarified_requirement_file")
+    if clarified_rel:
+        clarified_path = bundle_dir / str(clarified_rel)
+        if clarified_path.exists():
+            try:
+                clarified_data = json.loads(clarified_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                return None, "INVALID", [f"Invalid clarified requirement file {clarified_path}: {exc}"], warnings
+            artifacts.append(
+                {
+                    "name": f"./{clarified_rel}",
+                    "sha256": _sha256_file(clarified_path),
+                    "detail": "Human-edited requirement draft (NOT formally proven)",
+                }
+            )
+
     verify_cmds = [
         "# Run inside the bundle directory with an out-of-band pinned public key:",
         "witness bundle-verify . --public-key <pinned-public-key.pem>"
@@ -226,6 +243,7 @@ def _collect_bundle_context(
         "datatypes": list(manifest.get("datatypes") or []),
         "attestations": dict(attestations),
         "triage": triage_data,
+        "clarified_requirement": clarified_data,
         "artifacts": artifacts,
         "verify_commands": verify_cmds,
         "predicate_type": str((statement or {}).get("predicateType", WITNESS_PREDICATE_TYPE if sig_path.exists() else "")),
@@ -342,6 +360,7 @@ def _collect_attestation_context(
         "datatypes": [],
         "attestations": {},
         "triage": None,
+        "clarified_requirement": None,
         "artifacts": artifacts,
         "verify_commands": verify_cmds,
         "predicate_type": WITNESS_BUILD_PREDICATE_TYPE,
@@ -494,7 +513,23 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
         "## 0. Problem Statement",
         "",
     ]
-    if problem_text:
+    clarified = ctx.get("clarified_requirement")
+    if isinstance(clarified, dict):
+        orig_text = str(clarified.get("original_requirement") or problem_text or "").strip()
+        clar_text = str(clarified.get("clarified_requirement") or "").strip()
+        disclaimer = str(clarified.get("disclaimer") or "Human-edited draft — NOT a formally verified artifact.")
+        author = str(clarified.get("author") or "unknown")
+        edited_at = str(clarified.get("edited_at") or "")
+        lines.append("### Original Requirement")
+        lines.append("")
+        lines.append(f"> {orig_text}")
+        lines.append("")
+        lines.append("### Human-Clarified Requirement (`HUMAN-EDITED DRAFT · NOT FORMALLY PROVEN`)")
+        lines.append("")
+        lines.append(f"> {clar_text}")
+        lines.append(">")
+        lines.append(f"> — _Author: `{author}`" + (f" · Edited: `{edited_at}`" if edited_at else "") + f" · {disclaimer}_")
+    elif problem_text:
         lines.append(f"> {problem_text}")
         if problem_src:
             lines.append(f"> — _Source: `{problem_src}`_")
@@ -881,7 +916,33 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
         obligations_html = '<p class="empty-note">No entry preconditions are assumed by the exported functions in Section 1.</p>'
 
     problem_text, problem_src = _resolve_problem_statement(ctx)
-    if problem_text:
+    clarified = ctx.get("clarified_requirement")
+    if isinstance(clarified, dict):
+        orig_text = str(clarified.get("original_requirement") or problem_text or "").strip()
+        clar_text = str(clarified.get("clarified_requirement") or "").strip()
+        disclaimer = str(clarified.get("disclaimer") or "Human-edited draft — NOT a formally verified artifact.")
+        author = str(clarified.get("author") or "unknown")
+        edited_at = str(clarified.get("edited_at") or "")
+        edited_suffix = f" · Edited {esc(edited_at)}" if edited_at else ""
+        problem_html = (
+            '<div class="problem-compare">'
+            '<div class="problem-box">'
+            '<div class="subsection-title">Original Requirement</div>'
+            f'<p class="problem-text">{esc(orig_text)}</p>'
+            + (f'<div class="mono small muted" style="margin-top:4px;">Source: {esc(problem_src)}</div>' if problem_src else "")
+            + "</div>"
+            '<div class="problem-box problem-box-draft">'
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">'
+            '<span class="subsection-title" style="margin:0;">Human-Clarified Requirement</span>'
+            '<span class="badge badge-unknown">HUMAN-EDITED DRAFT · NOT FORMALLY PROVEN</span>'
+            "</div>"
+            f'<p class="problem-text" style="white-space:pre-line;">{esc(clar_text)}</p>'
+            f'<div class="mono small muted" style="margin-top:6px;">Author: {esc(author)}{edited_suffix}</div>'
+            f'<div class="small muted" style="margin-top:4px;">{esc(disclaimer)}</div>'
+            "</div>"
+            "</div>"
+        )
+    elif problem_text:
         problem_html = (
             '<div class="problem-box">'
             f'<p class="problem-text">{esc(problem_text)}</p>'
@@ -1233,11 +1294,22 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
       border-left: 2px solid var(--verified);
       padding-left: 0.375rem;
     }}
+    .problem-compare {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.75rem;
+    }}
     .problem-box {{
       border: 1px solid var(--border);
       border-left: 3px solid var(--border-strong);
       background: var(--surface);
       padding: 0.625rem 0.875rem;
+    }}
+    .problem-box-draft {{
+      border-left: 4px solid var(--unknown);
+    }}
+    @media (max-width: 720px) {{
+      .problem-compare {{ grid-template-columns: 1fr; }}
     }}
     .problem-text {{
       margin: 0;

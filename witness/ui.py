@@ -64,6 +64,7 @@ from witness.repo_verify import (
 )
 from witness.review import (
     ReviewToken,
+    build_orchestrator_overview,
     create_review_token,
     export_review_html,
     export_review_packet,
@@ -77,6 +78,7 @@ from witness.review import (
     token_allows_session,
 )
 from witness.sanity_gate import DEFAULT_DAFNY_PATH
+from witness.webhooks import emit_webhook_event
 from witness.session import (
     STATUS_AWAITING_CONFIRMATION,
     STATUS_CONFLICT_RESOLUTION,
@@ -663,6 +665,21 @@ class WitnessUIState:
             surface="ui",
             allow_partial=allow_partial,
         )
+        if any(str(d.get("verdict") or "").strip().lower() == "defer" for d in decisions_payload):
+            emit_webhook_event(
+                "review.deferred",
+                {"session_id": session_id, "respondent_id": respondent.id, "status": updated.status},
+            )
+        if updated.status == STATUS_CONFLICT_RESOLUTION:
+            emit_webhook_event(
+                "session.conflict_resolution",
+                {"session_id": session_id, "arbiter": updated.policy.arbiter},
+            )
+        elif updated.status == STATUS_LOCKED:
+            emit_webhook_event(
+                "session.locked",
+                {"session_id": session_id, "lock_path": updated.lock_path},
+            )
         if updated.status == STATUS_QUEUED or (updated.status == STATUS_LOCKED and updated.auto_prove):
             self._worker_pool.wake()
         return updated
@@ -703,6 +720,11 @@ class WitnessUIState:
             arbiter=respondent,
             surface="ui",
         )
+        if updated.status == STATUS_LOCKED:
+            emit_webhook_event(
+                "session.locked",
+                {"session_id": session_id, "lock_path": updated.lock_path},
+            )
         if updated.status == STATUS_QUEUED or (updated.status == STATUS_LOCKED and updated.auto_prove):
             self._worker_pool.wake()
         return updated
@@ -786,6 +808,8 @@ class WitnessUIState:
         actor: str | None = None,
     ) -> dict[str, Any]:
         report = import_review_packet(self.store, packet, actor_override=actor)
+        for sid in report.conflicts_triggered:
+            emit_webhook_event("session.conflict_resolution", {"session_id": sid, "source": "packet_import"})
         if pick_next_work_items(self.store):
             self._worker_pool.wake()
         return report.to_dict()
@@ -1418,6 +1442,12 @@ def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> ty
                 tokens = [{**t.to_dict(), "expired": is_token_expired(t)} for t in list_review_tokens(state.store)]
                 self._send_json(HTTPStatus.OK, {"tokens": tokens})
                 return
+            if path == "/api/review/overview":
+                qs = urllib.parse.parse_qs(parsed.query)
+                batch_id = (qs.get("batch_id") or [None])[0]
+                overview = build_orchestrator_overview(state.store, batch_id=batch_id)
+                self._send_json(HTTPStatus.OK, overview)
+                return
             if path == "/api/review/export":
                 qs = urllib.parse.parse_qs(parsed.query)
                 target = (qs.get("target") or [None])[0]
@@ -1547,6 +1577,42 @@ def make_handler(state: WitnessUIState, *, owner_token: str | None = None) -> ty
                 body = self._read_json_body()
             except (json.JSONDecodeError, ValueError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+
+            if path == "/api/review/probe":
+                sid = str(body.get("session_id") or "").strip()
+                if not sid:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Missing session_id"})
+                    return
+                raw_sess = state.get_session(sid)
+                if not isinstance(raw_sess, SessionRecord):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown session: {sid}"})
+                    return
+                if has_tok and rtok is not None and not token_allows_session(rtok, raw_sess):
+                    self._send_json(HTTPStatus.FORBIDDEN, {"error": "Session outside scoped review link"})
+                    return
+                if raw_sess.current_spec is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Session has no active draft specification to probe"})
+                    return
+                inputs = body.get("inputs")
+                if not isinstance(inputs, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "inputs must be a JSON object"})
+                    return
+                expected_out = body.get("expected_output")
+                if isinstance(expected_out, str) and not expected_out.strip():
+                    expected_out = None
+                try:
+                    from witness.probe import probe_draft_spec
+
+                    probe_res = probe_draft_spec(
+                        raw_sess.current_spec,
+                        inputs,
+                        expected_output=expected_out,
+                    )
+                except ValueError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, probe_res.to_dict())
                 return
 
             if has_tok and rtok is not None:

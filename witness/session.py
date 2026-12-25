@@ -166,6 +166,12 @@ def serialize_spec_summary(spec: DraftSpec) -> dict[str, Any]:
     return {
         "method_name": spec.method_name,
         "signature": sig,
+        "parameters": [
+            {"name": p["name"], "type": p["type"]} if isinstance(p, dict) else {"name": p[0], "type": p[1]}
+            for p in spec.parameters
+        ],
+        "return_name": spec.return_name,
+        "return_type": spec.return_type,
         "requires_count": len(spec.requires),
         "ensures_count": len(spec.ensures),
         "datatypes": [dt["name"] if isinstance(dt, dict) else dt[0] for dt in spec.datatypes],

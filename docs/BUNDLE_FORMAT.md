@@ -64,6 +64,7 @@ Producer requirements:
 | `exports` | Both | Explicit unique list of exported public function names, distinguishing public entrypoints from bundled runtime types. |
 | `spec_hash`, `proof_certificate_id` | Both | Specification digest and SHA-256 binding `(spec_hash, impl_hash, toolchain_hash, code_sha256)`. |
 | `triage_file` | Both | `"triage.json"` when present, otherwise `null`. |
+| `clarified_requirement_file` | Both (optional in v1) | `"clarified-requirement.json"` when present, otherwise `null`. Explicitly labeled human-edited draft (`is_proven: false`). |
 | `attestations` | Both | Purity scan verdict flags (`no_io`, `no_clock`, `no_threads`, `no_random`, `verified_by`, `scanned_classes` or `scanned_types`, `violations`). |
 | `datatypes` | Both | Algebraic datatype descriptors (`name`, `kind` in `enum\|record\|tagged_sum`, `java_class` or `clr_type`, `variants`). |
 | `functions` | Both | One entry per exported function listed in `exports`. |
@@ -180,6 +181,12 @@ try (URLClassLoader loader = new URLClassLoader(
 - Normative Schema: [`schemas/triage.v1.schema.json`](../schemas/triage.v1.schema.json) (`https://witness.obsvra.com/schemas/triage.v1.schema.json`).
 
 Documents requirements outside the pure verifiable core alongside `boundary_contract` notes for integration tests, runtime monitors, observability checks, or simulation models.
+
+### 8.1 Optional Human-Clarified Requirement Draft (`clarified-requirement.json`)
+
+- Normative Schema: [`schemas/clarified-requirement.v1.schema.json`](../schemas/clarified-requirement.v1.schema.json) (`https://witness.obsvra.com/schemas/clarified-requirement.v1.schema.json`).
+
+Teams may generate an editable prose summary from locked confirmation decisions via `witness clarify specs/<Name>.locked.json --out clarified-requirement.json --author <name>` and include it in a bundle via `--clarified-requirement clarified-requirement.json`. The artifact is hashed into the in-toto `subject[]` list of `bundle.sigstore.json`, **MUST** set `is_proven: false` (bundle verification fails closed otherwise), and is rendered side-by-side with the original requirement in `Witness Statement` with an explicit **HUMAN-EDITED DRAFT · NOT FORMALLY PROVEN** badge.
 
 ---
 

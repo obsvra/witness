@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from typing import Any
 
 CATEGORY_META: dict[str, dict[str, str]] = {
@@ -265,6 +266,53 @@ def present_finding(
         "input_rows": input_rows,
         "output_row": output_row,
     }
+
+
+_PRESENTATION_CACHE_LOCK = threading.Lock()
+_PRESENTATION_CACHE: dict[tuple[str, str, bool], dict[str, Any]] = {}
+_PRESENTATION_CACHE_MAX = 512
+
+
+def _clone_presentation(pres: dict[str, Any]) -> dict[str, Any]:
+    return {
+        **pres,
+        "input_rows": [dict(r) for r in (pres.get("input_rows") or [])],
+        "output_row": dict(pres["output_row"]) if isinstance(pres.get("output_row"), dict) else pres.get("output_row"),
+    }
+
+
+def present_finding_cached(
+    spec: Any,
+    finding: Any,
+    *,
+    spec_hash: str,
+    finding_id: str,
+    enabled: bool | None = None,
+) -> dict[str, Any]:
+    """Thread-safe cached wrapper around `present_finding` keyed by `(spec_hash, finding_id, enabled)`.
+
+    Returns an isolated copy so callers can never mutate cached entries, and never
+    rewrites verified input/output literals.
+    """
+    use_plain = presenter_enabled(enabled)
+    key = (str(spec_hash), str(finding_id), use_plain)
+    with _PRESENTATION_CACHE_LOCK:
+        cached = _PRESENTATION_CACHE.get(key)
+        if cached is not None:
+            return _clone_presentation(cached)
+
+    pres = present_finding(spec, finding, enabled=use_plain)
+    with _PRESENTATION_CACHE_LOCK:
+        if len(_PRESENTATION_CACHE) >= _PRESENTATION_CACHE_MAX:
+            _PRESENTATION_CACHE.pop(next(iter(_PRESENTATION_CACHE)))
+        _PRESENTATION_CACHE[key] = _clone_presentation(pres)
+    return _clone_presentation(pres)
+
+
+def clear_presentation_cache() -> None:
+    """Clear the in-memory grounded presentation cache."""
+    with _PRESENTATION_CACHE_LOCK:
+        _PRESENTATION_CACHE.clear()
 
 
 def build_ratification_examples(

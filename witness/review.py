@@ -23,6 +23,7 @@ from witness.presenter import (
     REJECT_REASONS,
     build_ratification_examples,
     present_finding,
+    present_finding_cached,
 )
 
 from witness.session import (
@@ -746,7 +747,15 @@ def scope_session_snapshot_for_token(
         scoped_conflicts = list(snap.get("conflicts") or []) if rtok.can_resolve_conflicts else []
         for item in scoped_conflicts:
             if "presentation" not in item:
-                item["presentation"] = present_finding(spec_ctx, item)
+                if session.current_spec_hash and item.get("finding_id"):
+                    item["presentation"] = present_finding_cached(
+                        spec_ctx,
+                        item,
+                        spec_hash=session.current_spec_hash,
+                        finding_id=str(item["finding_id"]),
+                    )
+                else:
+                    item["presentation"] = present_finding(spec_ctx, item)
         snap["conflicts"] = scoped_conflicts
         snap["pending_findings"] = scoped_conflicts if rtok.can_resolve_conflicts else []
         snap["can_resolve_conflicts"] = bool(
@@ -760,7 +769,15 @@ def scope_session_snapshot_for_token(
         ]
         for item in assigned:
             if "presentation" not in item:
-                item["presentation"] = present_finding(spec_ctx, item)
+                if session.current_spec_hash and item.get("finding_id"):
+                    item["presentation"] = present_finding_cached(
+                        spec_ctx,
+                        item,
+                        spec_hash=session.current_spec_hash,
+                        finding_id=str(item["finding_id"]),
+                    )
+                else:
+                    item["presentation"] = present_finding(spec_ctx, item)
             resps = list(item.get("responses") or [])
             actor_voted = any(r.get("respondent_id") == actor_id for r in resps)
             other_count = sum(1 for r in resps if r.get("respondent_id") != actor_id)
@@ -799,3 +816,181 @@ def format_review_url(
     scheme: str = "http",
 ) -> str:
     return f"{scheme}://{host}:{port}/review?token={token}"
+
+
+def build_orchestrator_overview(
+    store: SessionStore,
+    *,
+    batch_id: str | None = None,
+) -> dict[str, Any]:
+    """Aggregate stakeholder progress matrix, deferred questions, and conflicts for Studio Tab 2."""
+    sessions = [
+        s
+        for s in store.list_sessions()
+        if batch_id is None or s.batch_id == batch_id
+    ]
+
+    matrix_map: dict[str, dict[str, Any]] = {}
+    deferred_feed: list[dict[str, Any]] = []
+    conflicts_feed: list[dict[str, Any]] = []
+
+    def _ensure_row(resp_id: str, *, display_name: str = "", role: str = "reviewer") -> dict[str, Any]:
+        entry = matrix_map.get(resp_id)
+        if entry is None:
+            entry = {
+                "respondent_id": resp_id,
+                "display_name": display_name or resp_id,
+                "role": role or "reviewer",
+                "assigned_total": 0,
+                "decided_count": 0,
+                "accepted_count": 0,
+                "rejected_count": 0,
+                "deferred_count": 0,
+                "pending_count": 0,
+                "sessions": [],
+            }
+            matrix_map[resp_id] = entry
+        elif display_name and entry["display_name"] == resp_id:
+            entry["display_name"] = display_name
+        return entry
+
+    for sess in sessions:
+        method_name = (sess.contract_summary or {}).get("method_name") or sess.label or sess.id
+        snap = sess.snapshot()
+        active_round = sess.current_round
+        findings_by_id = {
+            str(f.get("finding_id") or ""): f
+            for f in (sess.pending_findings or [])
+            if f.get("finding_id")
+        }
+
+        # Collect stakeholders mentioned in policy or responses
+        resp_ids_for_sess: list[Respondent] = list(sess.policy.respondents or [])
+        seen_ids = {r.id for r in resp_ids_for_sess}
+        for rec in sess.responses:
+            if rec.respondent.id not in seen_ids:
+                resp_ids_for_sess.append(rec.respondent)
+                seen_ids.add(rec.respondent.id)
+
+        # Stakeholder matrix aggregation (for active confirmation / conflict sessions or anyone who responded)
+        if sess.status in (STATUS_AWAITING_CONFIRMATION, STATUS_CONFLICT_RESOLUTION):
+            for r in resp_ids_for_sess:
+                row = _ensure_row(r.id, display_name=r.display_name, role=r.role)
+                assigned_fids = [
+                    str(f["finding_id"])
+                    for f in (sess.pending_findings or [])
+                    if f.get("finding_id")
+                    and is_finding_assigned_to(sess.policy, str(f.get("category") or ""), r.id)
+                ]
+                latest_by_fid: dict[str, Any] = {}
+                for rec in sess.responses:
+                    if (
+                        rec.round == active_round
+                        and rec.respondent.id == r.id
+                        and rec.finding_id in assigned_fids
+                        and not rec.is_resolution
+                    ):
+                        latest_by_fid[rec.finding_id] = rec
+                decided = len(latest_by_fid)
+                pending = max(0, len(assigned_fids) - decided)
+                acc = sum(1 for rec in latest_by_fid.values() if rec.verdict == "accept")
+                rej = sum(1 for rec in latest_by_fid.values() if rec.verdict == "reject")
+                dfd = sum(1 for rec in latest_by_fid.values() if rec.verdict == "defer")
+                row["assigned_total"] += len(assigned_fids)
+                row["decided_count"] += decided
+                row["accepted_count"] += acc
+                row["rejected_count"] += rej
+                row["deferred_count"] += dfd
+                row["pending_count"] += pending
+                if assigned_fids or decided:
+                    row["sessions"].append(
+                        {
+                            "session_id": sess.id,
+                            "method_name": method_name,
+                            "status": sess.status,
+                            "assigned": len(assigned_fids),
+                            "decided": decided,
+                            "pending": pending,
+                        }
+                    )
+
+        # Deferred questions feed (latest response per (respondent, finding_id) in current round)
+        latest_all: dict[tuple[str, str], Any] = {}
+        for rec in sess.responses:
+            if rec.round == active_round:
+                latest_all[(rec.respondent.id, rec.finding_id)] = rec
+        for (_rid, fid), rec in latest_all.items():
+            if rec.verdict != "defer":
+                continue
+            f_meta = findings_by_id.get(fid) or {}
+            deferred_feed.append(
+                {
+                    "session_id": sess.id,
+                    "method_name": method_name,
+                    "round": active_round,
+                    "finding_id": fid,
+                    "headline": f_meta.get("headline") or fid,
+                    "category": f_meta.get("category") or "",
+                    "respondent_id": rec.respondent.id,
+                    "display_name": rec.respondent.display_name,
+                    "role": rec.respondent.role,
+                    "reason_code": rec.reason_code,
+                    "note": rec.note or "",
+                    "decided_at": rec.decided_at,
+                }
+            )
+
+        # Side-by-side conflicts feed
+        if sess.status == STATUS_CONFLICT_RESOLUTION:
+            spec_ctx = sess.current_spec or snap.get("contract_summary")
+            for item in snap.get("conflicts") or []:
+                fid = str(item.get("finding_id") or "")
+                resps = list(item.get("responses") or [])
+                accept_votes = [r for r in resps if r.get("verdict") == "accept"]
+                reject_votes = [r for r in resps if r.get("verdict") == "reject"]
+                defer_votes = [r for r in resps if r.get("verdict") == "defer"]
+                pres = item.get("presentation") or (
+                    present_finding_cached(
+                        spec_ctx,
+                        item,
+                        spec_hash=sess.current_spec_hash,
+                        finding_id=fid,
+                    )
+                    if (sess.current_spec_hash and fid)
+                    else present_finding(spec_ctx, item)
+                )
+                conflicts_feed.append(
+                    {
+                        "session_id": sess.id,
+                        "method_name": method_name,
+                        "round": active_round,
+                        "arbiter": sess.policy.arbiter,
+                        "finding_id": fid,
+                        "category": item.get("category") or "",
+                        "headline": item.get("headline") or fid,
+                        "inputs": item.get("inputs") or {},
+                        "output": item.get("output"),
+                        "presentation": pres,
+                        "accept_votes": accept_votes,
+                        "reject_votes": reject_votes,
+                        "defer_votes": defer_votes,
+                    }
+                )
+
+    stakeholder_matrix = sorted(
+        matrix_map.values(),
+        key=lambda r: (-int(r["pending_count"]), str(r["respondent_id"])),
+    )
+    deferred_feed.sort(key=lambda d: str(d.get("decided_at") or ""), reverse=True)
+
+    return {
+        "batch_id": batch_id,
+        "stakeholder_matrix": stakeholder_matrix,
+        "deferred_feed": deferred_feed,
+        "conflicts_feed": conflicts_feed,
+        "counts": {
+            "stakeholders": len(stakeholder_matrix),
+            "deferred": len(deferred_feed),
+            "conflicts": len(conflicts_feed),
+        },
+    }

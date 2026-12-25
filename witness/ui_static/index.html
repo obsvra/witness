@@ -352,6 +352,26 @@
             </div>
           </div>
 
+          <!-- Orchestrator Progress Matrix, Deferred Feed & Arbiter Diff (Phase D) -->
+          <div id="orchestrator-card" class="card hidden">
+            <div class="card-header">
+              <div>
+                <h3>Orchestrator Overview</h3>
+                <p class="muted small">
+                  Live stakeholder progress, deferred questions, and side-by-side Arbiter conflict resolution.
+                </p>
+              </div>
+              <div class="toolbar-actions">
+                <span id="orch-stakeholder-count" class="badge">0 reviewers</span>
+                <span id="orch-deferred-count" class="badge">0 deferred</span>
+                <span id="orch-conflict-count" class="badge">0 conflicts</span>
+              </div>
+            </div>
+            <div id="orch-matrix-wrap" class="orch-section"></div>
+            <div id="orch-deferred-wrap" class="orch-section"></div>
+            <div id="orch-conflicts-wrap" class="orch-section"></div>
+          </div>
+
           <!-- Scoped Review Link & Token Manager (toggled from a batch card) -->
           <div id="share-link-card" class="card hidden">
             <div class="card-header">

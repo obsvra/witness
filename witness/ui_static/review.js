@@ -479,6 +479,83 @@ function renderActiveCard() {
   $("#btn-next-card").disabled = state.cardIndex >= findings.length - 1;
   renderPips();
   updateSubmitProgressButton();
+  renderProbeInputs(sess, f);
+}
+
+function renderProbeInputs(sess, activeFinding) {
+  const grid = $("#probe-inputs-grid");
+  if (!grid) return;
+  const summary = (sess && sess.contract_summary) || {};
+  let params = Array.isArray(summary.parameters) && summary.parameters.length
+    ? summary.parameters
+    : Object.keys((activeFinding && activeFinding.inputs) || {}).map((name) => ({ name, type: "int" }));
+  const sampleInputs = (activeFinding && activeFinding.inputs) || {};
+  grid.innerHTML = params
+    .map((p) => {
+      const ph = sampleInputs[p.name] !== undefined ? String(sampleInputs[p.name]) : "";
+      return `
+      <label class="probe-field">
+        <span class="field-label mono">${esc(p.name)} <span class="muted">(${esc(p.type)})</span></span>
+        <input type="text" class="text-input mono" data-probe-param="${esc(p.name)}" placeholder="${esc(ph)}" />
+      </label>`;
+    })
+    .join("");
+  const expEl = $("#probe-expected-output");
+  if (expEl && activeFinding && activeFinding.output !== null && activeFinding.output !== undefined) {
+    expEl.placeholder = `e.g. ${String(activeFinding.output)}`;
+  }
+}
+
+async function runProbeSandbox() {
+  if (!state.session) return;
+  const btn = $("#btn-run-probe");
+  const spinner = $("#probe-spinner");
+  const box = $("#probe-result-box");
+  const inputs = {};
+  document.querySelectorAll("[data-probe-param]").forEach((el) => {
+    const val = el.value.trim();
+    if (val !== "") {
+      inputs[el.dataset.probeParam] = val;
+    } else if (el.placeholder !== "") {
+      inputs[el.dataset.probeParam] = el.placeholder;
+    }
+  });
+  const expRaw = ($("#probe-expected-output") && $("#probe-expected-output").value.trim()) || "";
+  const body = { session_id: state.session.id, inputs };
+  if (expRaw) body.expected_output = expRaw;
+
+  btn.disabled = true;
+  spinner.classList.remove("hidden");
+  box.classList.add("hidden");
+  try {
+    const res = await apiJson("/api/review/probe", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    const toneMap = {
+      ALLOWED_BY_DRAFT: "verified",
+      PRECONDITION_SATISFIED: "info",
+      FORBIDDEN_BY_DRAFT: "danger",
+      EXCLUDED_BY_PRECONDITION: "warn",
+      ERROR: "danger",
+    };
+    const tone = toneMap[res.verdict] || "neutral";
+    const extraParts = [];
+    if (res.sample_output !== null && res.sample_output !== undefined) {
+      extraParts.push(`<div class="small mono" style="margin-top:6px;">Sample valid output: <strong>${esc(res.sample_output)}</strong>${res.output_unique === false ? " (other outputs may also satisfy the draft)" : ""}</div>`);
+    }
+    if (Array.isArray(res.failed_clauses) && res.failed_clauses.length) {
+      extraParts.push(`<div class="small mono" style="margin-top:6px;">Failed clause: <code>${esc(res.failed_clauses.join("; "))}</code></div>`);
+    }
+    box.innerHTML = `<span class="stamp ${tone}">${esc(res.verdict.replaceAll("_", " "))}</span><p style="margin:8px 0 0;">${esc(res.plain_summary || res.error || "")}</p>${extraParts.join("")}`;
+    box.classList.remove("hidden");
+  } catch (err) {
+    box.innerHTML = `<span class="stamp danger">ERROR</span><p style="margin:8px 0 0;">${esc(err.message)}</p>`;
+    box.classList.remove("hidden");
+  } finally {
+    btn.disabled = false;
+    spinner.classList.add("hidden");
+  }
 }
 
 function renderReasonChips(containerSel, reasons, selectedCode) {
@@ -955,6 +1032,9 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   $("#btn-save-draft").addEventListener("click", savePartialDraftToServer);
+  if ($("#btn-run-probe")) {
+    $("#btn-run-probe").addEventListener("click", runProbeSandbox);
+  }
   $("#btn-open-receipt").addEventListener("click", renderReceiptView);
   $("#btn-back-to-deck").addEventListener("click", () => renderDeckView());
   $("#btn-final-submit").addEventListener("click", submitFinalDecisions);

@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://witness.obsvra.com/schemas/clarified-requirement.v1.schema.json",
+  "title": "Witness Human-Clarified Requirement Draft (v1)",
+  "description": "Optional human-edited plain-English requirement artifact accompanying a Witness bundle. Explicitly NOT a formally verified artifact (`is_proven: false`).",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "format_version",
+    "artifact_kind",
+    "is_proven",
+    "disclaimer",
+    "author",
+    "edited_at",
+    "human_edited",
+    "source_locked_specs",
+    "original_requirement",
+    "clarified_requirement"
+  ],
+  "properties": {
+    "format_version": { "const": "1" },
+    "artifact_kind": { "const": "human_clarified_requirement_draft" },
+    "is_proven": { "const": false },
+    "disclaimer": { "type": "string", "minLength": 1 },
+    "author": { "type": "string", "minLength": 1 },
+    "edited_at": { "type": "string", "minLength": 1 },
+    "human_edited": { "type": "boolean" },
+    "source_locked_specs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["method_name", "locked_spec_sha256"],
+        "properties": {
+          "method_name": { "type": "string", "minLength": 1 },
+          "locked_spec_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "original_requirement": { "type": "string", "minLength": 1 },
+    "clarified_requirement": { "type": "string", "minLength": 1 },
+    "per_function": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["method_name", "original_requirement", "clarified_requirement", "decisions_referenced"],
+        "properties": {
+          "method_name": { "type": "string", "minLength": 1 },
+          "original_requirement": { "type": "string" },
+          "clarified_requirement": { "type": "string" },
+          "decisions_referenced": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  }
+}

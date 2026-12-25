@@ -752,3 +752,38 @@ h2.card-title {
   background: var(--surface-card);
   padding: 10px 12px;
 }
+
+.probe-panel {
+  margin-top: 14px;
+}
+
+.probe-inputs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.probe-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.probe-expected-row {
+  margin-top: 10px;
+}
+
+.probe-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.probe-result-box {
+  margin-top: 12px;
+  padding: 12px;
+  border: var(--hairline) solid var(--border-strong);
+  background: var(--surface-card);
+}

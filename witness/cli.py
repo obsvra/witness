@@ -318,6 +318,7 @@ def bundle_command(
     signing_key: Path | None = None,
     allow_unsigned: bool = False,
     triage_path: Path | None = None,
+    clarified_requirement_path: Path | None = None,
     require_locked_specs: bool = False,
     mutation_check: bool = False,
     allow_triage_drift: bool = False,
@@ -343,6 +344,7 @@ def bundle_command(
         signing_key=signing_key,
         allow_unsigned=allow_unsigned,
         triage_path=triage_path,
+        clarified_requirement_path=clarified_requirement_path,
         require_locked_specs=require_locked_specs,
         mutation_check=mutation_check,
         allow_triage_drift=allow_triage_drift,
@@ -364,7 +366,38 @@ def bundle_command(
         print(f"  bundle.sigstore.json:  {res.sig_path}")
     if res.triage_path is not None:
         print(f"  triage.json:           {res.triage_path}")
+    if res.clarified_requirement_path is not None:
+        print(f"  clarified-req (draft): {res.clarified_requirement_path}")
     print(f"  proof_certificate_id:  {res.proof_certificate_id}")
+    return 0
+
+
+def clarify_command(
+    locked_paths: list[Path],
+    *,
+    out_path: Path | None = None,
+    author: str | None = None,
+    edited_text: str | None = None,
+) -> int:
+    from witness.clarify import draft_clarified_requirement_from_locks
+
+    resolved_author = (author or os.environ.get("WITNESS_ACTOR") or os.environ.get("USER") or "unknown").strip()
+    try:
+        artifact = draft_clarified_requirement_from_locks(
+            locked_paths,
+            author=resolved_author,
+            edited_text=edited_text,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"CLARIFY FAILED: {exc}", file=sys.stderr)
+        return 1
+    rendered = json.dumps(artifact, indent=2) + "\n"
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+        print(f"Wrote human-clarified requirement draft (is_proven=false) -> {out_path}")
+    else:
+        print(rendered, end="")
     return 0
 
 
@@ -1734,6 +1767,13 @@ def main(argv: list[str] | None = None) -> int:
     bundle_parser.add_argument("--signing-key", dest="signing_key", type=Path, default=None, help="PKCS#8 private key PEM (Ed25519 or ECDSA P-256)")
     bundle_parser.add_argument("--allow-unsigned", action="store_true", help="Emit bundle without bundle.sigstore.json (local dev only)")
     bundle_parser.add_argument("--triage", dest="triage_path", type=Path, default=None, help="Optional Stage 0 triage.json to include")
+    bundle_parser.add_argument(
+        "--clarified-requirement",
+        dest="clarified_requirement_path",
+        type=Path,
+        default=None,
+        help="Optional clarified-requirement.json draft (human-edited, NOT formally proven) to bundle and sign",
+    )
     bundle_parser.add_argument("--require-locked-specs", action="store_true", help="Fail if any input lacks specs/<Method>.locked.json")
     bundle_parser.add_argument(
         "--mutation-check",
@@ -1761,6 +1801,15 @@ def main(argv: list[str] | None = None) -> int:
     mutate_parser.add_argument("--format", dest="output_format", choices=("text", "json"), default="text")
     mutate_parser.add_argument("--max-mutants", type=int, default=DEFAULT_MAX_MUTANTS)
     mutate_parser.add_argument("--method", dest="method_name", default=None)
+
+    clarify_parser = subparsers.add_parser(
+        "clarify",
+        help="Draft an optional human-edited clarified-requirement.json from locked specs (is_proven=false)",
+    )
+    clarify_parser.add_argument("locked_paths", nargs="+", type=Path, help="One or more specs/<Name>.locked.json files")
+    clarify_parser.add_argument("--out", dest="out_path", type=Path, default=None, help="Write clarified-requirement.json to this path")
+    clarify_parser.add_argument("--author", default=None, help="Author/editor name recorded in provenance")
+    clarify_parser.add_argument("--text", dest="edited_text", default=None, help="Explicit human-edited clarified requirement text")
 
     diff_parser = subparsers.add_parser(
         "diff",
@@ -1952,6 +2001,7 @@ def main(argv: list[str] | None = None) -> int:
             signing_key=args.signing_key,
             allow_unsigned=args.allow_unsigned,
             triage_path=args.triage_path,
+            clarified_requirement_path=args.clarified_requirement_path,
             require_locked_specs=args.require_locked_specs,
             mutation_check=args.mutation_check,
             allow_triage_drift=args.allow_triage_drift,
@@ -1985,6 +2035,13 @@ def main(argv: list[str] | None = None) -> int:
             output_format=args.output_format,
             max_mutants=args.max_mutants,
             method_name=args.method_name,
+        )
+    if args.command == "clarify":
+        return clarify_command(
+            args.locked_paths,
+            out_path=args.out_path,
+            author=args.author,
+            edited_text=args.edited_text,
         )
     if args.command == "bundle-verify":
         return bundle_verify_command(

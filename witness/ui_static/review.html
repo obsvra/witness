@@ -179,6 +179,25 @@
         </div>
       </article>
 
+      <details id="probe-sandbox-panel" class="card disclosure probe-panel">
+        <summary>Test Your Own Example (Live Dafny / Z3 Check)</summary>
+        <p class="muted small" style="margin-top:6px;">
+          Enter custom inputs (and optionally an expected output) to check whether the current draft allows or excludes them.
+        </p>
+        <div id="probe-inputs-grid" class="probe-inputs-grid"></div>
+        <div class="probe-expected-row">
+          <label class="field-label" for="probe-expected-output">
+            Expected output <span class="muted small">(optional — leave blank for Z3 to suggest a valid output)</span>
+          </label>
+          <input id="probe-expected-output" type="text" class="text-input mono" placeholder="e.g. 4" />
+        </div>
+        <div class="probe-actions">
+          <button id="btn-run-probe" class="btn btn-primary btn-sm" type="button">Check Against Draft</button>
+          <span id="probe-spinner" class="muted small hidden">Checking with Dafny / Z3…</span>
+        </div>
+        <div id="probe-result-box" class="probe-result-box hidden"></div>
+      </details>
+
       <nav class="deck-footer" aria-label="Card navigation">
         <div class="nav-arrows">
           <button id="btn-prev-card" class="btn btn-ghost" type="button">← Previous</button>

@@ -1354,3 +1354,44 @@ input[type="text"]:focus {
   border-color: var(--accent, #1f5a3e);
   color: var(--ink, #1c1917);
 }
+
+.orch-section {
+  margin-top: 14px;
+}
+.orch-heading {
+  margin: 0 0 8px 0;
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted, #665f56);
+}
+.arbiter-conflict-card {
+  border: 1px solid var(--border-strong, #c5beb3);
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 10px;
+}
+.arbiter-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+.arbiter-side {
+  border: 1px solid var(--border, #dcd7ce);
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+.arbiter-side-accept {
+  border-left: 3px solid #1f5a3e;
+}
+.arbiter-side-reject {
+  border-left: 3px solid #b42318;
+}
+.arbiter-vote {
+  margin-top: 6px;
+  font-size: 12px;
+}
+@media (max-width: 720px) {
+  .arbiter-diff-grid { grid-template-columns: 1fr; }
+}

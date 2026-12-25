@@ -88,6 +88,9 @@
     "triage_file": {
       "type": ["string", "null"]
     },
+    "clarified_requirement_file": {
+      "type": ["string", "null"]
+    },
     "attestations": {
       "type": "object",
       "additionalProperties": true,

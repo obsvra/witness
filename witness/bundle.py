@@ -61,6 +61,7 @@ from witness.dafny_runner import (
     resolve_dafny_bin,
     run_dafny,
 )
+from witness.clarify import CLARIFIED_REQUIREMENT_FILENAME, validate_clarified_requirement
 from witness.lock import load_locked_spec
 from witness.sanity_gate import check_anti_cheat, run_dafny_audit
 
@@ -91,6 +92,7 @@ class BundleResult:
     manifest_path: Path | None = None
     sig_path: Path | None = None
     triage_path: Path | None = None
+    clarified_requirement_path: Path | None = None
     code_jar_sha256: str = ""
     code_artifact_sha256: str = ""
     manifest_sha256: str = ""
@@ -1295,6 +1297,7 @@ def _sign_bundle(
     code_jar_sha256: str,
     manifest_sha256: str,
     triage_sha256: str | None,
+    clarified_req_sha256: str | None = None,
     manifest_obj: dict[str, Any],
     code_filename: str = "code.jar",
 ) -> dict[str, Any]:
@@ -1304,6 +1307,8 @@ def _sign_bundle(
     ]
     if triage_sha256 is not None:
         subjects.append({"name": "triage.json", "digest": {"sha256": triage_sha256}})
+    if clarified_req_sha256 is not None:
+        subjects.append({"name": CLARIFIED_REQUIREMENT_FILENAME, "digest": {"sha256": clarified_req_sha256}})
 
     predicate: dict[str, Any] = {
         "format_version": BUNDLE_FORMAT_VERSION,
@@ -1917,6 +1922,7 @@ def build_jvm_bundle(
     signing_key: str | Path | None = None,
     allow_unsigned: bool = False,
     triage_path: str | Path | None = None,
+    clarified_requirement_path: str | Path | None = None,
     require_locked_specs: bool = False,
     mutation_check: bool = False,
     allow_triage_drift: bool = False,
@@ -1965,6 +1971,31 @@ def build_jvm_bundle(
             triage_data = json.loads(triage_src.read_text())
         except json.JSONDecodeError as exc:
             return BundleResult(success=False, bundle_dir=resolved_out, error=f"Invalid triage JSON {triage_src}: {exc}")
+
+    clarified_src: Path | None = None
+    if clarified_requirement_path is not None:
+        clarified_src = Path(clarified_requirement_path)
+        if not clarified_src.exists():
+            return BundleResult(
+                success=False,
+                bundle_dir=resolved_out,
+                error=f"Clarified requirement file not found: {clarified_src}",
+            )
+        try:
+            clarified_data = json.loads(clarified_src.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return BundleResult(
+                success=False,
+                bundle_dir=resolved_out,
+                error=f"Invalid clarified requirement JSON {clarified_src}: {exc}",
+            )
+        clar_errs = validate_clarified_requirement(clarified_data)
+        if clar_errs:
+            return BundleResult(
+                success=False,
+                bundle_dir=resolved_out,
+                error="Invalid clarified requirement artifact:\n" + "\n".join(clar_errs),
+            )
 
     javac_bin = _resolve_javac_bin()
     if javac_bin is None:
@@ -2311,6 +2342,13 @@ def build_jvm_bundle(
             shutil.copy2(triage_src, out_triage_path)
             triage_sha256 = _sha256_file(out_triage_path)
 
+        out_clarified_path: Path | None = None
+        clarified_req_sha256: str | None = None
+        if clarified_src is not None:
+            out_clarified_path = resolved_out / CLARIFIED_REQUIREMENT_FILENAME
+            shutil.copy2(clarified_src, out_clarified_path)
+            clarified_req_sha256 = _sha256_file(out_clarified_path)
+
         exports = [fn["name"] for fn in fn_entries]
         jvm_lock_status = (
             "locked" if all(fn["spec_lock_status"] == "locked" for fn in fn_entries)
@@ -2351,6 +2389,7 @@ def build_jvm_bundle(
             "spec_hash": bundle_spec_hash,
             "proof_certificate_id": proof_cert_id,
             "triage_file": "triage.json" if out_triage_path is not None else None,
+            "clarified_requirement_file": CLARIFIED_REQUIREMENT_FILENAME if out_clarified_path is not None else None,
             "attestations": attestations,
             "datatypes": dt_entries,
             "functions": fn_entries,
@@ -2367,6 +2406,7 @@ def build_jvm_bundle(
                 code_jar_sha256=code_jar_sha256,
                 manifest_sha256=manifest_sha256,
                 triage_sha256=triage_sha256,
+                clarified_req_sha256=clarified_req_sha256,
                 manifest_obj=manifest_obj,
             )
             sig_path = resolved_out / SIGSTORE_BUNDLE_FILENAME
@@ -2381,6 +2421,7 @@ def build_jvm_bundle(
             manifest_path=manifest_path,
             sig_path=sig_path,
             triage_path=out_triage_path,
+            clarified_requirement_path=out_clarified_path,
             code_jar_sha256=code_jar_sha256,
             code_artifact_sha256=code_jar_sha256,
             manifest_sha256=manifest_sha256,
@@ -2749,6 +2790,7 @@ def build_dotnet_bundle(
     signing_key: str | Path | None = None,
     allow_unsigned: bool = False,
     triage_path: str | Path | None = None,
+    clarified_requirement_path: str | Path | None = None,
     require_locked_specs: bool = False,
     mutation_check: bool = False,
     allow_triage_drift: bool = False,
@@ -2798,6 +2840,34 @@ def build_dotnet_bundle(
             triage_data = json.loads(triage_src.read_text())
         except json.JSONDecodeError as exc:
             return BundleResult(success=False, runtime="dotnet", bundle_dir=resolved_out, error=f"Invalid triage JSON {triage_src}: {exc}")
+
+    clarified_src: Path | None = None
+    if clarified_requirement_path is not None:
+        clarified_src = Path(clarified_requirement_path)
+        if not clarified_src.exists():
+            return BundleResult(
+                success=False,
+                runtime="dotnet",
+                bundle_dir=resolved_out,
+                error=f"Clarified requirement file not found: {clarified_src}",
+            )
+        try:
+            clarified_data = json.loads(clarified_src.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            return BundleResult(
+                success=False,
+                runtime="dotnet",
+                bundle_dir=resolved_out,
+                error=f"Invalid clarified requirement JSON {clarified_src}: {exc}",
+            )
+        clar_errs = validate_clarified_requirement(clarified_data)
+        if clar_errs:
+            return BundleResult(
+                success=False,
+                runtime="dotnet",
+                bundle_dir=resolved_out,
+                error="Invalid clarified requirement artifact:\n" + "\n".join(clar_errs),
+            )
 
     dotnet_bin = _resolve_dotnet_bin()
     if dotnet_bin is None:
@@ -3165,6 +3235,13 @@ def build_dotnet_bundle(
             shutil.copy2(triage_src, out_triage_path)
             triage_sha256 = _sha256_file(out_triage_path)
 
+        out_clarified_path: Path | None = None
+        clarified_req_sha256: str | None = None
+        if clarified_src is not None:
+            out_clarified_path = resolved_out / CLARIFIED_REQUIREMENT_FILENAME
+            shutil.copy2(clarified_src, out_clarified_path)
+            clarified_req_sha256 = _sha256_file(out_clarified_path)
+
         exports = [fn["name"] for fn in fn_entries]
         dotnet_lock_status = (
             "locked" if all(fn["spec_lock_status"] == "locked" for fn in fn_entries)
@@ -3206,6 +3283,7 @@ def build_dotnet_bundle(
             "spec_hash": bundle_spec_hash,
             "proof_certificate_id": proof_cert_id,
             "triage_file": "triage.json" if out_triage_path is not None else None,
+            "clarified_requirement_file": CLARIFIED_REQUIREMENT_FILENAME if out_clarified_path is not None else None,
             "attestations": attestations,
             "datatypes": dt_entries,
             "functions": fn_entries,
@@ -3222,6 +3300,7 @@ def build_dotnet_bundle(
                 code_jar_sha256=code_dll_sha256,
                 manifest_sha256=manifest_sha256,
                 triage_sha256=triage_sha256,
+                clarified_req_sha256=clarified_req_sha256,
                 manifest_obj=manifest_obj,
                 code_filename="code.dll",
             )
@@ -3237,6 +3316,7 @@ def build_dotnet_bundle(
             manifest_path=manifest_path,
             sig_path=sig_path,
             triage_path=out_triage_path,
+            clarified_requirement_path=out_clarified_path,
             code_jar_sha256="",
             code_artifact_sha256=code_dll_sha256,
             manifest_sha256=manifest_sha256,
@@ -3320,6 +3400,19 @@ def verify_bundle(
                 errors.extend(t_errs)
                 warnings.extend(t_warns)
 
+    clarified_rel = manifest.get("clarified_requirement_file")
+    if clarified_rel:
+        clarified_path = root / str(clarified_rel)
+        if not clarified_path.exists():
+            errors.append(f"Missing clarified requirement file declared in manifest: {clarified_path}")
+        else:
+            try:
+                clar_obj = json.loads(clarified_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                errors.append(f"Invalid {clarified_rel} JSON: {exc}")
+            else:
+                errors.extend(validate_clarified_requirement(clar_obj))
+
     if not sig_path.exists():
         if not allow_unsigned:
             errors.append(f"Missing required Sigstore bundle: {sig_path} (pass allow_unsigned=True for unsigned dev bundles)")
@@ -3374,6 +3467,12 @@ def verify_bundle(
                                 errors.append(f"Missing triage file declared in manifest: {triage_p}")
                             elif subj_digests.get(str(triage_rel)) != _sha256_file(triage_p):
                                 errors.append(f"in-toto subject digest mismatch for {triage_rel}")
+                        if clarified_rel:
+                            clar_p = root / str(clarified_rel)
+                            if not clar_p.exists():
+                                errors.append(f"Missing clarified requirement file declared in manifest: {clar_p}")
+                            elif subj_digests.get(str(clarified_rel)) != _sha256_file(clar_p):
+                                errors.append(f"in-toto subject digest mismatch for {clarified_rel}")
 
                     if not errors:
                         if public_key is None:

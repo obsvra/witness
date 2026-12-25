@@ -901,7 +901,13 @@ async function refreshAllViews() {
     if (state.reviewToken) {
       await loadInbox(seq);
     } else {
-      await Promise.all([loadSessionsList(seq), loadInbox(seq), loadBatches(seq), loadWaves(seq)]);
+      await Promise.all([
+        loadSessionsList(seq),
+        loadInbox(seq),
+        loadOrchestratorOverview(seq),
+        loadBatches(seq),
+        loadWaves(seq),
+      ]);
     }
   } finally {
     state.refreshingViews = false;
@@ -1016,6 +1022,125 @@ async function loadInbox(seq = undefined) {
           </div>`;
       })
       .join("");
+  } catch {
+    // ignore transient poll errors
+  }
+}
+
+async function loadOrchestratorOverview(seq = undefined) {
+  const card = $("#orchestrator-card");
+  if (!card || state.reviewToken) return;
+  try {
+    const data = await api("/api/review/overview");
+    if (seq !== undefined && seq < state.refreshSeq) return;
+    const matrix = data.stakeholder_matrix || [];
+    const deferred = data.deferred_feed || [];
+    const conflicts = data.conflicts_feed || [];
+    const hasAny = matrix.length || deferred.length || conflicts.length;
+    card.classList.toggle("hidden", !hasAny);
+    if (!hasAny) return;
+
+    $("#orch-stakeholder-count").textContent = `${matrix.length} reviewer(s)`;
+    $("#orch-deferred-count").textContent = `${deferred.length} deferred`;
+    $("#orch-conflict-count").textContent = `${conflicts.length} conflict(s)`;
+
+    const matrixWrap = $("#orch-matrix-wrap");
+    if (matrix.length) {
+      const rows = matrix
+        .map(
+          (r) => `
+          <tr>
+            <td class="mono"><strong>${esc(r.display_name || r.respondent_id)}</strong></td>
+            <td class="mono small">${esc(r.role || "reviewer")}</td>
+            <td>${r.assigned_total}</td>
+            <td>${r.decided_count}</td>
+            <td>${r.pending_count ? `<span class="badge concrete">${r.pending_count}</span>` : "0"}</td>
+            <td>${r.deferred_count || 0}</td>
+          </tr>`
+        )
+        .join("");
+      matrixWrap.innerHTML = `
+        <h4 class="orch-heading">Stakeholder Progress Matrix</h4>
+        <div class="table-wrap">
+          <table class="repo-table">
+            <thead><tr><th>Respondent</th><th>Role</th><th>Assigned</th><th>Decided</th><th>Pending</th><th>Deferred</th></tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>`;
+    } else {
+      matrixWrap.innerHTML = "";
+    }
+
+    const defWrap = $("#orch-deferred-wrap");
+    if (deferred.length) {
+      defWrap.innerHTML =
+        `<h4 class="orch-heading">Deferred Questions Feed</h4>` +
+        deferred
+          .map(
+            (d) => `
+            <div class="inbox-card">
+              <div>
+                <div class="stage-title-row">
+                  <span class="status-pill neutral">DEFERRED</span>
+                  <strong class="mono">${esc(d.method_name)}</strong>
+                  <span class="badge mono">${esc(d.display_name || d.respondent_id)}</span>
+                  ${d.reason_code ? `<span class="badge">${esc(d.reason_code)}</span>` : ""}
+                </div>
+                <div class="small">${esc(d.headline)}</div>
+                ${d.note ? `<div class="muted small">“${esc(d.note)}”</div>` : ""}
+              </div>
+              <button type="button" class="btn btn-ghost btn-sm" data-open-session="${esc(d.session_id)}">Open Session</button>
+            </div>`
+          )
+          .join("");
+    } else {
+      defWrap.innerHTML = "";
+    }
+
+    const confWrap = $("#orch-conflicts-wrap");
+    if (conflicts.length) {
+      confWrap.innerHTML =
+        `<h4 class="orch-heading">Side-by-Side Arbiter Conflicts</h4>` +
+        conflicts
+          .map((c) => {
+            const renderVotes = (votes, emptyMsg) =>
+              votes.length
+                ? votes
+                    .map(
+                      (v) =>
+                        `<div class="arbiter-vote"><strong class="mono">${esc(v.respondent_id)}</strong> (${esc(v.role || "reviewer")})${v.reason_code ? ` <span class="badge">${esc(v.reason_code)}</span>` : ""}${v.note ? `<div class="small muted">${esc(v.note)}</div>` : ""}</div>`
+                    )
+                    .join("")
+                : `<div class="small muted">${emptyMsg}</div>`;
+            const noteId = `arb-note-${c.session_id}-${c.finding_id}`;
+            return `
+              <div class="arbiter-conflict-card">
+                <div class="stage-title-row">
+                  <span class="status-pill danger">CONFLICT</span>
+                  <strong class="mono">${esc(c.method_name)}</strong>
+                  <span class="small">${esc((c.presentation && c.presentation.card_title) || c.headline)}</span>
+                </div>
+                <div class="arbiter-diff-grid">
+                  <div class="arbiter-side arbiter-side-accept">
+                    <div class="small mono"><strong>YES — MATCHES INTENT (${c.accept_votes.length})</strong></div>
+                    ${renderVotes(c.accept_votes, "No accept votes.")}
+                  </div>
+                  <div class="arbiter-side arbiter-side-reject">
+                    <div class="small mono"><strong>NO — CHANGE SPEC (${c.reject_votes.length})</strong></div>
+                    ${renderVotes(c.reject_votes, "No reject votes.")}
+                  </div>
+                </div>
+                <div class="composer-actions" style="margin-top:8px;">
+                  <input id="${esc(noteId)}" type="text" class="text-input text-input-sm" style="flex:1;" placeholder="Optional binding arbiter note..." />
+                  <button type="button" class="btn btn-primary btn-sm" data-arbiter-resolve="accept" data-arb-sid="${esc(c.session_id)}" data-arb-fid="${esc(c.finding_id)}" data-arb-note="${esc(noteId)}">Bind: Yes</button>
+                  <button type="button" class="btn btn-ghost btn-sm" data-arbiter-resolve="reject" data-arb-sid="${esc(c.session_id)}" data-arb-fid="${esc(c.finding_id)}" data-arb-note="${esc(noteId)}">Bind: No</button>
+                </div>
+              </div>`;
+          })
+          .join("");
+    } else {
+      confWrap.innerHTML = "";
+    }
   } catch {
     // ignore transient poll errors
   }
@@ -1889,6 +2014,23 @@ document.addEventListener("DOMContentLoaded", () => {
   // Delegated click handlers for dynamic inspect & build buttons
   document.addEventListener("click", (e) => {
     const inspectTarget = e.target.closest("[data-inspect]");
+    const arbBtn = e.target.closest("[data-arbiter-resolve]");
+    if (arbBtn) {
+      const sid = arbBtn.dataset.arbSid;
+      const fid = arbBtn.dataset.arbFid;
+      const verdict = arbBtn.dataset.arbiterResolve;
+      const noteEl = document.getElementById(arbBtn.dataset.arbNote);
+      const note = noteEl ? noteEl.value.trim() : "";
+      const body = { resolutions: [{ finding_id: fid, verdict, note: note || null }] };
+      if (state.actor) body.actor = state.actor;
+      api(`/api/sessions/${encodeURIComponent(sid)}/resolve`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      })
+        .then(() => refreshAllViews())
+        .catch((err) => alert(`Resolve failed: ${err.message}`));
+      return;
+    }
     if (inspectTarget) {
       openInspector(inspectTarget.dataset.inspect);
       return;
