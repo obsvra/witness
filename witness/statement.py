@@ -548,7 +548,12 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
         lines.append("")
         lines.append(f"- **Signature:** `{_format_slot_signature(fn)}`")
         if fn.get("source_file"):
-            lines.append(f"- **Source / Locked Hash:** `{fn['source_file']}` · spec `{_short_hash(fn.get('locked_spec_hash') or fn.get('spec_hash'))}` · impl `{_short_hash(fn.get('impl_hash'))}`")
+            ver_part = f" · spec v{fn['spec_version']}" if int(fn.get("spec_version") or 1) > 1 else ""
+            prev_part = f" (prev `{_short_hash(fn.get('previous_spec_hash'), 12)}`)" if fn.get("previous_spec_hash") else ""
+            lines.append(
+                f"- **Source / Locked Hash:** `{fn['source_file']}`{ver_part}{prev_part} · "
+                f"spec `{_short_hash(fn.get('locked_spec_hash') or fn.get('spec_hash'))}` · impl `{_short_hash(fn.get('impl_hash'))}`"
+            )
         if inv.get("kind") == "state_passing":
             init = inv.get("initializer") or {}
             lines.append(
@@ -587,11 +592,23 @@ def render_statement_markdown(ctx: dict[str, Any]) -> str:
         any_confirmations = True
         who = fn.get("confirmed_by") or "Recorded confirmation"
         when = fn.get("confirmed_at") or ""
-        lines.append(
-            f"### `{fn.get('name')}` — Recorded by bundle signer as confirmed by {who}"
-            + (f" ({when})" if when else "")
-            + " *(manifest metadata — not an individual cryptographic signature)*"
-        )
+        rev_sigs = [s for s in (fn.get("reviewer_signatures") or []) if isinstance(s, dict)]
+        if rev_sigs:
+            sig_desc = ", ".join(
+                f"`{s.get('reviewer_id', '?')}` ({str(s.get('key_fingerprint', ''))[:12]})"
+                for s in rev_sigs
+            )
+            lines.append(
+                f"### `{fn.get('name')}` — Confirmed by {who}"
+                + (f" ({when})" if when else "")
+                + f" · **CRYPTOGRAPHICALLY SIGNED REVIEWER(S):** {sig_desc}"
+            )
+        else:
+            lines.append(
+                f"### `{fn.get('name')}` — Recorded by bundle signer as confirmed by {who}"
+                + (f" ({when})" if when else "")
+                + " *(manifest metadata — not an individual cryptographic signature)*"
+            )
         lines.append("")
         lines.append("| Case Inputs | Output | Decision | Adversarial Question & Recorded Note |")
         lines.append("|---|---|---|---|")
@@ -764,7 +781,7 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
                   <span class="badge badge-neutral">{esc(str(fn.get("purity", "pure")).upper())}</span>
                   {lock_badge}
                 </div>
-                <div class="mono small muted">{esc(str(fn.get("source_file", "")))} · impl {esc(_short_hash(fn.get("impl_hash"), 12))}</div>
+                <div class="mono small muted">{esc(str(fn.get("source_file", "")))}{f' · v{int(fn["spec_version"])}' if int(fn.get("spec_version") or 1) > 1 else ''} · impl {esc(_short_hash(fn.get("impl_hash"), 12))}</div>
               </div>
               <div class="sig-line mono">{esc(_format_slot_signature(fn))}</div>
               {state_html}
@@ -806,12 +823,26 @@ def render_statement_html(ctx: dict[str, Any]) -> str:
                 </tr>
                 """
             )
+        rev_sigs = [s for s in (fn.get("reviewer_signatures") or []) if isinstance(s, dict)]
+        if rev_sigs:
+            sig_summary = ", ".join(
+                f"{s.get('reviewer_id', '?')} ({str(s.get('key_fingerprint', ''))[:12]})"
+                for s in rev_sigs
+            )
+            conf_meta_html = (
+                f'<span class="badge badge-verified">&#10003; SIGNED REVIEWER(S): {esc(sig_summary)}</span>'
+            )
+        else:
+            conf_meta_html = (
+                f'<span class="muted small">Recorded by bundle signer as confirmed by <strong>{esc(str(who))}</strong>'
+                f'{f" · {esc(str(when))}" if when else ""} (manifest metadata — not an individual cryptographic signature)</span>'
+            )
         conf_blocks.append(
             f"""
             <div class="conf-group">
               <div class="conf-meta">
                 <span class="mono"><strong>{esc(str(fn.get("name", "")))}</strong></span>
-                <span class="muted small">Recorded by bundle signer as confirmed by <strong>{esc(str(who))}</strong>{f' · {esc(str(when))}' if when else ''} (manifest metadata — not an individual cryptographic signature)</span>
+                {conf_meta_html}
               </div>
               <table class="ledger-table">
                 <caption class="table-caption">Sampled adversarial confirmation interview decisions for {esc(str(fn.get("name", "")))}</caption>

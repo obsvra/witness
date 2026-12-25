@@ -111,6 +111,11 @@ _WHYML_ANTI_CHEAT_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "Forbidden `assume` bypasses formal verification; prove the property directly.",
     ),
     (
+        "admit",
+        re.compile(r"\badmit\b"),
+        "Forbidden `admit` bypasses formal verification; prove the property directly.",
+    ),
+    (
         "axiom",
         re.compile(r"\baxiom\b"),
         "Forbidden `axiom` declaration introduces an unproven assumption.",
@@ -119,6 +124,43 @@ _WHYML_ANTI_CHEAT_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "requires_false",
         re.compile(r"\brequires\s*\{\s*\(*\s*(?:false|not\s+\(*\s*true\s*\)*)\s*\)*\s*\}"),
         "Trivially contradictory precondition (`requires { false }`) makes the specification vacuous.",
+    ),
+)
+
+_VERUS_ANTI_CHEAT_RULES: tuple[tuple[str, re.Pattern[str], str], ...] = (
+    (
+        "assume",
+        re.compile(r"\bassume\s*\("),
+        "Forbidden `assume(...)` bypasses formal verification in Verus; prove the property directly.",
+    ),
+    (
+        "admit",
+        re.compile(r"\badmit\s*\("),
+        "Forbidden `admit(...)` bypasses formal verification in Verus; prove the property directly.",
+    ),
+    (
+        "external_body",
+        re.compile(r"#\s*\[\s*verifier\s*::\s*external_body\s*\]"),
+        "Forbidden `#[verifier::external_body]` skips body verification in Verus.",
+    ),
+    (
+        "external",
+        re.compile(r"#\s*\[\s*verifier\s*::\s*external\s*\]"),
+        "Forbidden `#[verifier::external]` skips verification in Verus.",
+    ),
+    (
+        "axiom",
+        re.compile(r"#\s*\[\s*verifier\s*::\s*axiom\s*\]"),
+        "Forbidden `#[verifier::axiom]` introduces an unproven assumption in Verus.",
+    ),
+    (
+        "requires_false",
+        re.compile(
+            r"\brequires\s+\(*\s*(?:false|!\s*\(*\s*true\s*\)*)\s*\)*"
+            r"(?=[ \t]*(?:,|\n|$|ensures\b|recommends\b|decreases\b|\{))",
+            re.MULTILINE,
+        ),
+        "Trivially contradictory precondition (`requires false`) makes the specification vacuous.",
     ),
 )
 
@@ -390,9 +432,17 @@ def run_dafny_audit_text(
 
 def check_anti_cheat(source: str, backend: str = "dafny") -> AntiCheatResult:
     """Reject specs or implementations containing verification-cheating constructs."""
+    if backend == "dafny":
+        rules = _DAFNY_ANTI_CHEAT_RULES
+    elif backend == "whyml":
+        rules = _WHYML_ANTI_CHEAT_RULES
+    elif backend == "verus":
+        rules = _VERUS_ANTI_CHEAT_RULES
+    else:
+        raise ValueError(f"Unsupported backend for anti-cheat gate: {backend!r}")
+
     sanitized = strip_comments_and_strings(source, backend=backend)
     raw_lines = source.splitlines()
-    rules = _WHYML_ANTI_CHEAT_RULES if backend == "whyml" else _DAFNY_ANTI_CHEAT_RULES
 
     violations: list[AntiCheatViolation] = []
     for rule_name, pattern, message in rules:

@@ -373,6 +373,7 @@ class ImportReport:
     applied_resolutions: int = 0
     applied_ambiguities: int = 0
     applied_ratifications: int = 0
+    verified_signatures: int = 0
     stale_skipped: list[str] = field(default_factory=list)
     conflicts_triggered: list[str] = field(default_factory=list)
     sessions_updated: list[str] = field(default_factory=list)
@@ -384,11 +385,53 @@ class ImportReport:
             "applied_resolutions": self.applied_resolutions,
             "applied_ambiguities": self.applied_ambiguities,
             "applied_ratifications": self.applied_ratifications,
+            "verified_signatures": self.verified_signatures,
             "stale_skipped": list(self.stale_skipped),
             "conflicts_triggered": list(self.conflicts_triggered),
             "sessions_updated": list(self.sessions_updated),
             "errors": list(self.errors),
         }
+
+
+def packet_to_reviewer_decision_payload(
+    packet: dict[str, Any],
+    *,
+    reviewer_id: str | None = None,
+) -> dict[str, Any]:
+    """Extract a canonical reviewer-signing payload from a review packet."""
+    raw_resp = packet.get("respondent") if isinstance(packet.get("respondent"), dict) else {}
+    clean_id = str(reviewer_id or raw_resp.get("id") or "").strip()
+    role = str(raw_resp.get("role") or "reviewer").strip()
+    return {
+        "reviewer_id": clean_id,
+        "role": role,
+        "packet_sha256": str(packet.get("packet_sha256") or ""),
+        "sessions": list(packet.get("sessions") or []),
+    }
+
+
+def sign_review_packet(
+    packet_or_path: dict[str, Any] | Path | str,
+    private_key_path: Path,
+    *,
+    reviewer_id: str | None = None,
+    out_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compute response checksum and attach a cryptographic `reviewer_signature`."""
+    from witness.reviewer_auth import sign_reviewer_decision
+
+    if isinstance(packet_or_path, (Path, str)):
+        packet = json.loads(Path(packet_or_path).read_text(encoding="utf-8"))
+    else:
+        packet = json.loads(json.dumps(packet_or_path))
+
+    packet["response_sha256"] = compute_response_checksum(packet)
+    sig_payload = packet_to_reviewer_decision_payload(packet, reviewer_id=reviewer_id)
+    sig_obj = sign_reviewer_decision(sig_payload, private_key_path, reviewer_id=reviewer_id)
+    packet["reviewer_signature"] = sig_obj
+    if out_path is not None:
+        _atomic_write_json(Path(out_path), packet)
+    return packet
 
 
 def import_review_packet(
@@ -397,6 +440,8 @@ def import_review_packet(
     *,
     actor_override: str | None = None,
     log_path: Path | None = None,
+    reviewer_keys: Path | dict[str, str | Path] | None = None,
+    require_signed: bool = False,
 ) -> ImportReport:
     """Validate and apply a completed review packet against live durable sessions."""
     if isinstance(packet_or_path, (Path, str)):
@@ -426,7 +471,30 @@ def import_review_packet(
     else:
         base_actor = default_respondent(repo_root=store.repo_root)
 
-    report = ImportReport()
+    verified_sigs = 0
+    sig_obj = packet.get("reviewer_signature")
+    if require_signed and not isinstance(sig_obj, dict):
+        raise ValueError("Signed reviewer decision required (missing reviewer_signature)")
+    if isinstance(sig_obj, dict) and (reviewer_keys is not None or require_signed):
+        from witness.reviewer_auth import load_reviewer_key_registry, verify_reviewer_signature
+
+        if reviewer_keys is None:
+            raise ValueError("Pinned reviewer key registry required to verify reviewer_signature")
+        registry = load_reviewer_key_registry(reviewer_keys)
+        sig_reviewer = str(sig_obj.get("reviewer_id") or base_actor.id).strip()
+        pub_key = registry.get(sig_reviewer)
+        if pub_key is None:
+            raise ValueError(f"Reviewer {sig_reviewer!r} is not present in the pinned reviewer key registry")
+        ok, sig_errs = verify_reviewer_signature(
+            packet_to_reviewer_decision_payload(packet, reviewer_id=sig_reviewer),
+            sig_obj,
+            pub_key,
+        )
+        if not ok:
+            raise ValueError("Reviewer signature verification failed: " + "; ".join(sig_errs))
+        verified_sigs = 1
+
+    report = ImportReport(verified_signatures=verified_sigs)
 
     for entry in raw_sessions:
         if not isinstance(entry, dict) or not entry.get("session_id"):

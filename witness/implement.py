@@ -182,8 +182,40 @@ def implement_and_verify(
     thinking_budget: int | None = None,
     cached_content: str | None = None,
     check_cheat: bool = True,
+    synthesizer: Any = None,
 ) -> ImplementResult:
-    """Generate -> anti-cheat gate -> verify -> feed error back -> regenerate."""
+    """Generate -> anti-cheat gate -> verify -> feed error back -> regenerate.
+
+    When `synthesizer` is passed (a registered synthesizer name or a
+    `ProofSynthesizer` instance), delegates through `witness.backends` so
+    external engines (e.g. DafnyPro, custom LLM loops) run behind the exact
+    same §0 anti-cheat, audit, and contract-binding gates.
+    """
+    if synthesizer is not None:
+        from witness.backends import DafnyBackend, get_synthesizer
+        from witness.spec_ir import spec_ir_from_draft
+
+        synth = get_synthesizer(synthesizer) if isinstance(synthesizer, str) else synthesizer
+        backend = DafnyBackend(dafny_bin=dafny_bin)
+        ir = spec_ir_from_draft(spec)
+        synth_res = synth.synthesize(
+            ir,
+            backend,
+            max_attempts=max_attempts,
+            model=model,
+            client=client,
+            dafny_bin=dafny_bin,
+            provider=provider,
+            thinking_budget=thinking_budget,
+            cached_content=cached_content,
+        )
+        return ImplementResult(
+            success=synth_res.success,
+            dfy_text=synth_res.source_text,
+            attempts=synth_res.attempts,
+            last_error=synth_res.last_error,
+        )
+
     previous_attempt: str | None = None
     previous_error: str | None = None
     dfy_text = ""

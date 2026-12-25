@@ -968,6 +968,36 @@ def batch_status_command(
     return 0
 
 
+def backends_command(output_format: str = "text") -> int:
+    """List registered prover backends, staggered build targets, and proof synthesizers."""
+    from witness.backends import list_backends, list_synthesizers
+
+    backends_payload = [b.capabilities().to_dict() for b in list_backends()]
+    synths_payload = [s.to_dict() for s in list_synthesizers()]
+    if output_format == "json":
+        print(json.dumps({"backends": backends_payload, "synthesizers": synths_payload}, indent=2))
+        return 0
+
+    print("Prover Backends:")
+    for b in backends_payload:
+        targets = ", ".join(b["supported_build_targets"]) or "(none yet)"
+        flags = []
+        if b["supports_symbolic_critique"]:
+            flags.append("symbolic-critique")
+        if b["supports_proof_synthesis"]:
+            flags.append("proof-synthesis")
+        if b["supports_audit_command"]:
+            flags.append("audit-cmd")
+        flag_str = ", ".join(flags) or "anti-cheat-only"
+        print(f"  {b['name']:8s}  [{b['status']}]  targets=[{targets}]  gates=[{flag_str}]")
+        if b.get("notes"):
+            print(f"            {b['notes']}")
+    print("\nProof Synthesizers:")
+    for s in synths_payload:
+        print(f"  {s['name']:12s}  backends=[{', '.join(s['supported_backends'])}]")
+    return 0
+
+
 def batch_run_command(
     batch_ref: str | None = None,
     *,
@@ -1467,20 +1497,29 @@ def review_import_command(
     *,
     actor: str | None = None,
     run_after: bool = False,
+    reviewer_keys: Path | None = None,
+    require_signed: bool = False,
     repo_root: Path | None = None,
     store: SessionStore | None = None,
 ) -> int:
     active_store = store or SessionStore(Path(repo_root or Path.cwd()).resolve())
     try:
-        report = import_review_packet(active_store, packet_path, actor_override=actor)
+        report = import_review_packet(
+            active_store,
+            packet_path,
+            actor_override=actor,
+            reviewer_keys=reviewer_keys,
+            require_signed=require_signed,
+        )
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         print(f"Error importing review packet: {exc}", file=sys.stderr)
         return 1
+    sig_note = f", {report.verified_signatures} verified signature(s)" if report.verified_signatures else ""
     print(
         f"Imported review packet: {report.applied_decisions} decision(s), "
         f"{report.applied_resolutions} resolution(s), "
         f"{report.applied_ambiguities} clarification(s), "
-        f"{report.applied_ratifications} ratification(s)."
+        f"{report.applied_ratifications} ratification(s){sig_note}."
     )
     if report.stale_skipped:
         print(f"  Skipped stale session(s) (round/spec changed): {', '.join(report.stale_skipped)}")
@@ -1491,6 +1530,78 @@ def review_import_command(
     if run_after:
         batch_run_command(repo_root=active_store.repo_root)
     return 1 if report.errors and not report.sessions_updated else 0
+
+
+def review_sign_command(
+    packet_path: Path,
+    *,
+    signing_key: Path,
+    actor: str | None = None,
+    out_path: Path | None = None,
+) -> int:
+    from witness.review import sign_review_packet
+
+    target_out = out_path or packet_path
+    try:
+        signed = sign_review_packet(packet_path, signing_key, reviewer_id=actor, out_path=target_out)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        print(f"Error signing review packet: {exc}", file=sys.stderr)
+        return 1
+    sig = signed["reviewer_signature"]
+    print(
+        f"Signed review packet as {sig['reviewer_id']} ({sig['algorithm']}, "
+        f"fp={sig['key_fingerprint'][:16]}...) -> {target_out}"
+    )
+    return 0
+
+
+def spec_history_command(
+    spec_path: Path,
+    *,
+    specs_dir: Path | None = None,
+    output_format: str = "text",
+) -> int:
+    from witness.lock import list_dependent_re_review_obligations, load_locked_spec
+
+    try:
+        locked = load_locked_spec(spec_path)
+    except (OSError, json.JSONDecodeError, KeyError) as exc:
+        print(f"Error reading locked spec {spec_path}: {exc}", file=sys.stderr)
+        return 1
+    eff_specs_dir = specs_dir or spec_path.parent
+    dependents = list_dependent_re_review_obligations(eff_specs_dir, locked.method_name)
+    payload = {
+        "method_name": locked.method_name,
+        "spec_version": locked.spec_version,
+        "content_hash": locked.content_hash,
+        "previous_spec_hash": locked.previous_spec_hash,
+        "confirmed_at": locked.confirmed_at,
+        "confirmed_by": locked.confirmed_by,
+        "history": locked.history,
+        "reviewer_signatures": locked.reviewer_signatures,
+        "dependents_requiring_review": dependents,
+    }
+    if output_format == "json":
+        print(json.dumps(payload, indent=2))
+        return 0
+    print(f"Spec History: {locked.method_name} (v{locked.spec_version})")
+    print(f"  Current hash:  {locked.content_hash}")
+    if locked.previous_spec_hash:
+        print(f"  Previous hash: {locked.previous_spec_hash}")
+    if locked.reviewer_signatures:
+        print(f"  Reviewer sigs: {len(locked.reviewer_signatures)} cryptographic signature(s)")
+    if locked.history:
+        print("  Prior versions:")
+        for entry in locked.history:
+            reason = f" — {entry['superseded_reason']}" if entry.get("superseded_reason") else ""
+            print(f"    v{entry.get('spec_version')}: {str(entry.get('content_hash', ''))[:16]} ({entry.get('confirmed_at', '')}){reason}")
+    else:
+        print("  Prior versions: (none — initial v1)")
+    if dependents:
+        print("  Downstream dependents requiring re-review:")
+        for dep in dependents:
+            print(f"    - {dep['method_name']} (v{dep['spec_version']}, {dep['lock_path']})")
+    return 0
 
 
 def review_link_command(
@@ -1811,6 +1922,20 @@ def main(argv: list[str] | None = None) -> int:
     clarify_parser.add_argument("--author", default=None, help="Author/editor name recorded in provenance")
     clarify_parser.add_argument("--text", dest="edited_text", default=None, help="Explicit human-edited clarified requirement text")
 
+    hist_parser = subparsers.add_parser(
+        "spec-history",
+        help="Show locked-spec version lineage, cryptographic reviewer signatures, and impacted dependents",
+    )
+    hist_parser.add_argument("spec_path", type=Path, help="Path to specs/<Name>.locked.json")
+    hist_parser.add_argument("--specs-dir", dest="specs_dir", type=Path, default=None, help="Directory of locked specs for dependent lookup")
+    hist_parser.add_argument("--format", dest="output_format", choices=("text", "json"), default="text")
+
+    backends_parser = subparsers.add_parser(
+        "backends",
+        help="List registered prover backends, staggered build targets, and proof synthesizers",
+    )
+    backends_parser.add_argument("--format", dest="output_format", choices=("text", "json"), default="text")
+
     diff_parser = subparsers.add_parser(
         "diff",
         help="Show concrete Z3 distinguishing examples between two locked specs (or vs. a git ref)",
@@ -1953,7 +2078,15 @@ def main(argv: list[str] | None = None) -> int:
     rev_imp = review_sub.add_parser("import", help="Import decisions from a completed JSON review packet")
     rev_imp.add_argument("packet_path", type=Path, help="Path to review packet JSON")
     rev_imp.add_argument("--as", dest="actor", default=None, help="Override respondent actor ID")
+    rev_imp.add_argument("--reviewer-keys", dest="reviewer_keys", type=Path, default=None, help="JSON key registry or directory of <id>.pub.pem keys")
+    rev_imp.add_argument("--require-signed", action="store_true", help="Fail closed unless packet carries a verified reviewer_signature")
     rev_imp.add_argument("--run-after", action="store_true", help="Run follow-up draft/proof steps after importing")
+
+    rev_sign = review_sub.add_parser("sign", help="Cryptographically sign a completed review packet with a reviewer key")
+    rev_sign.add_argument("packet_path", type=Path, help="Path to review response JSON")
+    rev_sign.add_argument("--signing-key", dest="signing_key", type=Path, required=True, help="Reviewer Ed25519 or ECDSA P-256 private key PEM")
+    rev_sign.add_argument("--as", dest="actor", default=None, help="Reviewer ID recorded in signature")
+    rev_sign.add_argument("--out", dest="out_path", type=Path, default=None, help="Output signed JSON path (default: overwrite input)")
 
     rev_link = review_sub.add_parser("link", help="Create a scoped Web UI review token URL for a respondent")
     rev_link.add_argument("target", nargs="?", default=None, help="Optional batch ID/name or session ID")
@@ -2043,6 +2176,14 @@ def main(argv: list[str] | None = None) -> int:
             author=args.author,
             edited_text=args.edited_text,
         )
+    if args.command == "spec-history":
+        return spec_history_command(
+            args.spec_path,
+            specs_dir=args.specs_dir,
+            output_format=args.output_format,
+        )
+    if args.command == "backends":
+        return backends_command(output_format=args.output_format)
     if args.command == "bundle-verify":
         return bundle_verify_command(
             args.bundle_dir,
@@ -2173,7 +2314,20 @@ def main(argv: list[str] | None = None) -> int:
                 output_format=args.output_format,
             )
         if args.review_action == "import":
-            return review_import_command(args.packet_path, actor=args.actor, run_after=args.run_after)
+            return review_import_command(
+                args.packet_path,
+                actor=args.actor,
+                run_after=args.run_after,
+                reviewer_keys=args.reviewer_keys,
+                require_signed=args.require_signed,
+            )
+        if args.review_action == "sign":
+            return review_sign_command(
+                args.packet_path,
+                signing_key=args.signing_key,
+                actor=args.actor,
+                out_path=args.out_path,
+            )
         if args.review_action == "link":
             exp_val = None if (args.expires_days is not None and args.expires_days <= 0) else args.expires_days
             return review_link_command(

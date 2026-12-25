@@ -129,6 +129,14 @@ def _extract_locked_spec_audit_meta(locked_path: Path) -> dict[str, Any]:
     confirmations = data.get("confirmations")
     if isinstance(confirmations, list) and confirmations:
         meta["confirmations"] = [c for c in confirmations if isinstance(c, dict)]
+    if isinstance(data.get("spec_version"), int):
+        meta["spec_version"] = data["spec_version"]
+    if isinstance(data.get("previous_spec_hash"), str) and data["previous_spec_hash"].strip():
+        meta["previous_spec_hash"] = data["previous_spec_hash"]
+    if isinstance(data.get("history"), list) and data["history"]:
+        meta["history"] = [h for h in data["history"] if isinstance(h, dict)]
+    if isinstance(data.get("reviewer_signatures"), list) and data["reviewer_signatures"]:
+        meta["reviewer_signatures"] = [s for s in data["reviewer_signatures"] if isinstance(s, dict)]
     return meta
 
 
